@@ -1801,3 +1801,57 @@ func TestAccountTest(t *testing.T) {
 		t.Fatalf("admin test requests = %s, %v", rows.raw, err)
 	}
 }
+
+func TestUsageFiltersRespectSince(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if err := SetPassword(ctx, e.st, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	c := e.client("203.0.113.1")
+	c.login(testPassword)
+
+	now := time.Now().Truncate(time.Millisecond)
+	old := now.Add(-30 * 24 * time.Hour)
+	for _, req := range []store.Request{
+		{At: now, KeyHash: "h-recent", KeyName: "recent", Account: "a1", Model: "m1", Status: store.StatusOK},
+		{At: old, KeyHash: "h-old", KeyName: "old", Account: "a-old", Model: "m-old", Status: store.StatusOK},
+	} {
+		if err := e.st.AddRequest(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type filterResp struct {
+		Key     []store.RequestKey     `json:"key"`
+		Model   []string               `json:"model"`
+		Account []store.RequestAccount `json:"account"`
+	}
+	get := func(days int) filterResp {
+		t.Helper()
+		since := now.Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
+		r := c.do("GET", fmt.Sprintf("/admin/api/usage/filters?since=%d", since), nil, nil)
+		if r.status != http.StatusOK {
+			t.Fatalf("filters(%dd) = %d %s", days, r.status, r.raw)
+		}
+		var out filterResp
+		if err := json.Unmarshal([]byte(r.raw), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	got7 := get(7)
+	if !reflect.DeepEqual(got7.Key, []store.RequestKey{{Hash: "h-recent", Name: "recent"}}) ||
+		!reflect.DeepEqual(got7.Model, []string{"m1"}) ||
+		!reflect.DeepEqual(got7.Account, []store.RequestAccount{{ID: "a1", Name: "a1"}}) {
+		t.Fatalf("7d filters = %+v", got7)
+	}
+
+	got90 := get(90)
+	if !reflect.DeepEqual(got90.Key, []store.RequestKey{{Hash: "h-old", Name: "old"}, {Hash: "h-recent", Name: "recent"}}) ||
+		!reflect.DeepEqual(got90.Model, []string{"m-old", "m1"}) ||
+		!reflect.DeepEqual(got90.Account, []store.RequestAccount{{ID: "a-old", Name: "a-old"}, {ID: "a1", Name: "a1"}}) {
+		t.Fatalf("90d filters = %+v", got90)
+	}
+}

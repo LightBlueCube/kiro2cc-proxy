@@ -2077,29 +2077,65 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
   };
 
   let earliestAt = 0;
-  async function renderFilters() {
-    const values = await api("GET", "usage/filters?" + new URLSearchParams({ since: String(Math.floor(since())) }));
+  let filterSeq = 0;
+  const preserved = {};
+
+  const makeSelect = (field, all) => h("select", {
+    onchange: e => {
+      state[field] = e.target.value;
+      if (preserved[field] && preserved[field].value !== state[field]) {
+        preserved[field].remove();
+        preserved[field] = null;
+      }
+      guarded(reload);
+    },
+  }, h("option", { value: "" }, all));
+
+  function setOptions(el, field, options, all) {
+    const selected = state[field];
+    let kept = null;
+    if (selected && !options.some(([v]) => v === selected)) {
+      const prev = [...el.options].find(o => o.value === selected);
+      kept = h("option", { value: selected, selected: true }, prev ? prev.textContent : selected);
+    }
+    preserved[field] = kept;
+    el.replaceChildren(
+      h("option", { value: "" }, all),
+      ...(kept ? [kept] : []),
+      ...options.map(([v, label]) => h("option", { value: v, selected: v === selected }, label)));
+    el.value = selected;
+  }
+
+  const keySelect = userMode ? null : makeSelect("key", t("calls.all_keys"));
+  const modelSelect = makeSelect("model", t("calls.all_models"));
+  const accountSelect = makeSelect("account", t("calls.all_accounts"));
+  const metrics = [["cost", t("calls.metric.cost")], ["tokens", t("calls.metric.tokens")]];
+
+  filters.replaceChildren(
+    h("label", {}, t("calls.range"), h("select", {
+      onchange: e => {
+        state.range = e.target.value;
+        state.granularity = defaultGranularity(state.range);
+        guarded(reloadWithFilters);
+      },
+    }, Object.keys(ranges).map(r => h("option", { value: r, selected: r === state.range }, t("calls.range.last", { range: r }))))),
+    ...(keySelect ? [h("label", {}, t("common.key"), keySelect)] : []),
+    h("label", {}, t("common.model"), modelSelect),
+    h("label", {}, t("common.account"), accountSelect),
+    h("label", {}, t("calls.chart"), h("select", { onchange: e => { state.metric = e.target.value; renderChart({ preserveScroll: true }); } },
+      metrics.map(([v, label]) => h("option", { value: v, selected: v === state.metric }, label)))),
+    h("span", { class: "grow" }),
+    h("button", { onclick: e => guarded(async () => { if (onRefresh) await onRefresh(); await reloadWithFilters(); }, e.target) }, t("common.refresh")));
+
+  async function refreshFilters(sinceMs = Math.floor(since())) {
+    const seq = ++filterSeq;
+    const values = await api("GET", "usage/filters?" + new URLSearchParams({ since: String(sinceMs) }));
+    if (seq !== filterSeq) return false;
     earliestAt = values.earliest_at || 0;
-    // options are [value, label] pairs.
-    const select = (field, options, all) => h("select", { onchange: e => { state[field] = e.target.value; reload(); } },
-      h("option", { value: "" }, all), options.map(([v, label]) => h("option", { value: v, selected: v === state[field] }, label)));
-    const plain = values => values.map(v => [v, v]);
-    const metrics = [["cost", t("calls.metric.cost")], ["tokens", t("calls.metric.tokens")]];
-    filters.replaceChildren(
-      h("label", {}, t("calls.range"), h("select", {
-        onchange: e => {
-          state.range = e.target.value;
-          state.granularity = defaultGranularity(state.range);
-          guarded(reload);
-        },
-      }, Object.keys(ranges).map(r => h("option", { value: r, selected: r === state.range }, t("calls.range.last", { range: r }))))),
-      ...(userMode ? [] : [h("label", {}, t("common.key"), select("key", values.key.map(k => [k.hash, keyText(k.name, k.hash)]), t("calls.all_keys")))]),
-      h("label", {}, t("common.model"), select("model", plain(values.model), t("calls.all_models"))),
-      h("label", {}, t("common.account"), select("account", values.account.map(a => [a.id, a.name]), t("calls.all_accounts"))),
-      h("label", {}, t("calls.chart"), h("select", { onchange: e => { state.metric = e.target.value; renderChart({ preserveScroll: true }); } },
-        metrics.map(([v, label]) => h("option", { value: v, selected: v === state.metric }, label)))),
-      h("span", { class: "grow" }),
-      h("button", { onclick: e => guarded(async () => { if (onRefresh) await onRefresh(); await reload(); }, e.target) }, t("common.refresh")));
+    if (keySelect) setOptions(keySelect, "key", values.key.map(k => [k.hash, keyText(k.name, k.hash)]), t("calls.all_keys"));
+    setOptions(modelSelect, "model", values.model.map(v => [v, v]), t("calls.all_models"));
+    setOptions(accountSelect, "account", values.account.map(a => [a.id, a.name]), t("calls.all_accounts"));
+    return true;
   }
 
   const stat = (label, value, hint) => h("div", { title: hint || "" }, h("div", { class: "muted" }, label), h("div", { style: "font-size:18px;font-weight:600" }, value));
@@ -2491,10 +2527,9 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
     h("p", { class: "muted" }, t("calls.requests.note"))));
   }
 
-  async function reload() {
+  async function reload(rangeFrom = Math.floor(since())) {
     const seq = ++reloadSeq;
     granularitySeq++;
-    const rangeFrom = Math.floor(since());
     const tzMin = -new Date().getTimezoneOffset();
     const tz = String(tzMin);
     const granularity = state.granularity;
@@ -2517,7 +2552,13 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
     await loadRows(false);
   }
 
-  guarded(async () => { await renderFilters(); await reload(); });
+  async function reloadWithFilters() {
+    const rangeFrom = Math.floor(since());
+    if (!await refreshFilters(rangeFrom)) return;
+    await reload(rangeFrom);
+  }
+
+  guarded(reloadWithFilters);
 }
 
 views.calls = container => {
