@@ -3142,6 +3142,7 @@ func TestModelsExcludesOutOfRotationAccounts(t *testing.T) {
 	}{
 		{"paused", func() { acct1.SetPaused(true) }, func() { acct1.SetPaused(false) }},
 		{"disabled", func() { acct1.Disable(errors.New("sign in")) }, func() { acct1.Enable() }},
+		{"authRecheck", func() { acct1.BeginAuthRecheck(errors.New("proxy 502")) }, func() { acct1.ClearAuthRecheck(0) }},
 		{"blocked", func() { acct1.SetBlocked(errors.New("no proxy")) }, func() { acct1.SetBlocked(nil) }},
 		{"verify", func() { acct1.SetVerification(true, "https://accounts.google.com/v") }, func() { acct1.SetVerification(false, "") }},
 	}
@@ -4377,6 +4378,166 @@ func TestAutoRetry(t *testing.T) {
 		}
 		if recs := h.records.all(t, 1); recs[0].Err == nil || recs[0].Err.Kind != conv.ErrOverloaded {
 			t.Fatalf("record = %+v, want single failed record", recs[0])
+		}
+	})
+}
+
+func TestUncertainAuthTriggersRecheckAndSwitchesBoundConversation(t *testing.T) {
+	ctx := context.Background()
+	const model = "gemini-3.8-flash"
+
+	t.Run("uncertain_auth_pulls_out_of_rotation_and_switches_bound_conversation", func(t *testing.T) {
+		authFile := filepath.Join(t.TempDir(), "acct0-auth")
+		if err := os.WriteFile(authFile, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h := newHarness(t, 2, map[int][]string{0: {"FAKE_AGY_AUTH_FILE=" + authFile}})
+		acct0, acct1 := h.p.Account("acct0"), h.p.Account("acct1")
+		acct0.SetRouting(10, nil)
+		acct1.SetRouting(0, nil)
+
+		var rechecked []string
+		h.gw.recheckAuth = func(account *pool.Account, reason error) {
+			rechecked = append(rechecked, account.ID())
+			account.BeginAuthRecheck(reason)
+		}
+
+		// Establish a bound conversation on acct0 (higher priority).
+		first := h.complete(ctx, "alice", conv.Request{Model: model, Messages: []conv.Message{user("hello")}})
+		if first.err != nil {
+			t.Fatalf("first turn failed: %+v", first.err)
+		}
+		if recs := h.records.all(t, 1); recs[0].Account != "acct0" {
+			t.Fatalf("first account = %q, want acct0", recs[0].Account)
+		}
+
+		// Trigger an uncertain -32000 (proxy_502) on acct0 via a new conversation.
+		if err := os.WriteFile(authFile, []byte("proxy_502"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		failed := h.complete(ctx, "bob", conv.Request{Model: model, Messages: []conv.Message{user("other")}})
+		if failed.err == nil || failed.err.Kind != conv.ErrOverloaded || failed.err.RetryAfterSeconds != switchRetryAfterSeconds {
+			t.Fatalf("uncertain auth error = %+v, want retryable switch notice (503, Retry-After %d)", failed.err, switchRetryAfterSeconds)
+		}
+		if st := acct0.Status(); st.Disabled != "" || st.AuthRecheck == "" || acct0.InRotation() {
+			t.Fatalf("acct0 status = %+v, inRotation = %v; want authRecheck active, not disabled", st, acct0.InRotation())
+		}
+		if !slices.Equal(rechecked, []string{"acct0"}) {
+			t.Fatalf("rechecked = %v, want [acct0]", rechecked)
+		}
+
+		// A fresh conversation routes around acct0 straight to acct1.
+		fresh := h.complete(ctx, "carol", conv.Request{Model: model, Messages: []conv.Message{user("fresh")}})
+		if fresh.err != nil {
+			t.Fatalf("fresh turn failed: %+v", fresh.err)
+		}
+		if recs := h.records.all(t, 3); recs[2].Account != "acct1" {
+			t.Fatalf("fresh account = %q, want acct1", recs[2].Account)
+		}
+
+		// The conversation already bound to acct0 gets a definite switch notice
+		// on its next turn, then switches immediately to acct1 on retry.
+		followUp := conv.Request{
+			Model: model,
+			Messages: []conv.Message{
+				user("hello"),
+				{Role: conv.RoleAssistant, Text: first.text},
+				user("follow-up"),
+			},
+		}
+		notice := h.complete(ctx, "alice", followUp)
+		if notice.err == nil || notice.err.Kind != conv.ErrOverloaded || notice.err.RetryAfterSeconds != switchRetryAfterSeconds {
+			t.Fatalf("bound follow-up = %+v, want definite switch notice", notice.err)
+		}
+		switched := h.complete(ctx, "alice", followUp)
+		if switched.err != nil {
+			t.Fatalf("bound retry after switch = %+v", switched.err)
+		}
+		recs := h.records.all(t, 5)
+		if recs[4].Account != "acct1" || recs[4].ReplayReason != ReplaySwitchDefinite {
+			t.Fatalf("switched record = %+v, want acct1 with %q", recs[4], ReplaySwitchDefinite)
+		}
+	})
+
+	t.Run("definite_auth_disables_immediately_without_recheck", func(t *testing.T) {
+		h := newHarness(t, 2, map[int][]string{0: {"FAKE_AGY_AUTH_MODE=invalid_grant"}})
+		acct0, acct1 := h.p.Account("acct0"), h.p.Account("acct1")
+		acct0.SetRouting(10, nil)
+		acct1.SetRouting(0, nil)
+
+		recheckCalled := false
+		h.gw.recheckAuth = func(account *pool.Account, reason error) {
+			recheckCalled = true
+			account.BeginAuthRecheck(reason)
+		}
+
+		res := h.complete(ctx, "alice", conv.Request{Model: model, Messages: []conv.Message{user("hi")}})
+		if res.err == nil {
+			t.Fatal("expected auth failure on acct0")
+		}
+		if recheckCalled {
+			t.Fatal("RecheckAuth called for definite invalid_grant")
+		}
+		if st := acct0.Status(); st.Disabled == "" || st.AuthRecheck != "" {
+			t.Fatalf("acct0 status = %+v, want disabled without authRecheck", st)
+		}
+	})
+
+	t.Run("reopen_uncertain_auth_triggers_recheck_and_definite_switch", func(t *testing.T) {
+		authFile := filepath.Join(t.TempDir(), "acct0-auth")
+		if err := os.WriteFile(authFile, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		h := newHarness(t, 2, map[int][]string{0: {"FAKE_AGY_AUTH_FILE=" + authFile}})
+		acct0, acct1 := h.p.Account("acct0"), h.p.Account("acct1")
+		acct0.SetRouting(10, nil)
+		acct1.SetRouting(0, nil)
+
+		var rechecked []string
+		h.gw.recheckAuth = func(account *pool.Account, reason error) {
+			rechecked = append(rechecked, account.ID())
+			account.BeginAuthRecheck(reason)
+		}
+
+		first := h.complete(ctx, "alice", conv.Request{Model: model, Messages: []conv.Message{user("hello")}})
+		if first.err != nil {
+			t.Fatalf("first turn failed: %+v", first.err)
+		}
+		// Restart acct0 and wait for its old process to exit so the next turn
+		// must reopen the persisted session.
+		procs := acct0.LiveProcs()
+		acct0.Restart()
+		for _, proc := range procs {
+			<-proc.Done()
+		}
+		if err := os.WriteFile(authFile, []byte("timeout"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		followUp := conv.Request{
+			Model: model,
+			Messages: []conv.Message{
+				user("hello"),
+				{Role: conv.RoleAssistant, Text: first.text},
+				user("after restart"),
+			},
+		}
+		notice := h.complete(ctx, "alice", followUp)
+		if notice.err == nil || notice.err.Kind != conv.ErrOverloaded || notice.err.RetryAfterSeconds != switchRetryAfterSeconds {
+			t.Fatalf("reopen uncertain auth = %+v, want definite switch notice", notice.err)
+		}
+		if !slices.Equal(rechecked, []string{"acct0"}) {
+			t.Fatalf("rechecked = %v, want [acct0]", rechecked)
+		}
+		if st := acct0.Status(); st.Disabled != "" || st.AuthRecheck == "" {
+			t.Fatalf("acct0 status = %+v, want authRecheck active", st)
+		}
+		switched := h.complete(ctx, "alice", followUp)
+		if switched.err != nil {
+			t.Fatalf("retry after reopen uncertain auth = %+v", switched.err)
+		}
+		if recs := h.records.all(t, 3); recs[2].Account != "acct1" || recs[2].ReplayReason != ReplaySwitchDefinite {
+			t.Fatalf("switched record = %+v, want acct1 with %q", recs[2], ReplaySwitchDefinite)
 		}
 	})
 }

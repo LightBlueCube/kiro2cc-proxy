@@ -230,7 +230,8 @@ func (g *Gateway) startWarm(ctx context.Context, snap snapshot, account *pool.Ac
 			if ctx.Err() != nil {
 				return nil, err
 			}
-			return nil, newAccountError("could not rewind the conversation's session", false, err)
+			authFailed := g.handleAuthError(account, err)
+			return nil, newAccountError("could not rewind the conversation's session", authFailed, err)
 		}
 		if rewound {
 			r.mode = ModeRewind
@@ -402,6 +403,7 @@ func (g *Gateway) reopen(ctx context.Context, sess *session, r *run) error {
 	}
 	if err := proc.ReopenSession(ctx, sess.id, sessionSpec(sess.account, binding, r)); err != nil {
 		binding.Close()
+		g.handleAuthError(sess.account, err)
 		return err
 	}
 	g.mu.Lock()
@@ -514,10 +516,7 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 		if ctx.Err() != nil {
 			return nil, cancelledFailure()
 		}
-		authFailed := agy.IsAuthError(err)
-		if authFailed {
-			account.Disable(err)
-		}
+		authFailed := g.handleAuthError(account, err)
 		return nil, g.accountFailure(account.ID(), newAccountError("could not start a session on the account", authFailed, err))
 	}
 }

@@ -255,7 +255,7 @@ func TestRefreshAndSampleEnableRecoveredAccount(t *testing.T) {
 	if account.Status().Disabled == "" {
 		t.Fatal("cancelled Refresh cleared disabled when Verify was set")
 	}
-	finishRefresh(account, true, errors.New("verify your account to continue"))
+	e.monitor.finishRefresh(account, true, errors.New("verify your account to continue"))
 	if account.Status().Disabled != "" {
 		t.Fatalf("disabled = %q, want empty once auth succeeded and Verify is set", account.Status().Disabled)
 	}
@@ -798,5 +798,230 @@ func TestSetOnQuotaNotifiesAfterRefresh(t *testing.T) {
 	}
 	if gotID != "a" || gotGroups == 0 {
 		t.Fatalf("OnQuota got (%q, %d groups), want (\"a\", >0)", gotID, gotGroups)
+	}
+}
+
+func newMonitorEnvWithEnv(t *testing.T, extraEnv ...string) (monitorEnv, func(method string) int) {
+	t.Helper()
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "acp.jsonl")
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st, err := store.Open(filepath.Join(dir, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	env := append([]string{agytest.EnvRun + "=1", "FAKE_AGY_LOG=" + logPath}, extraEnv...)
+	p, err := pool.New(pool.Config{Bin: os.Args[0], TurnsPerAccount: 1, Log: log, Accounts: []pool.AccountConfig{{
+		Name: "a", Home: filepath.Join(dir, "home"), Env: env,
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	monitor := NewMonitor(MonitorConfig{Store: st, Pool: p, Profile: gateway.IdleProfile(), OnSample: NewAttributor(st, log).Attribute, Log: log})
+	t.Cleanup(func() { monitor.Forget("a") })
+	countMethod := func(method string) int {
+		t.Helper()
+		f, err := os.Open(logPath)
+		if os.IsNotExist(err) {
+			return 0
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		n := 0
+		for scanner := bufio.NewScanner(f); scanner.Scan(); {
+			var line struct{ Method string }
+			if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
+				t.Fatal(err)
+			}
+			if line.Method == method {
+				n++
+			}
+		}
+		return n
+	}
+	return monitorEnv{st: st, p: p, monitor: monitor, quotaReads: func() int { return countMethod("ls/RetrieveUserQuotaSummary") }}, countMethod
+}
+
+func withShortAuthBackoff(t *testing.T, steps []time.Duration) {
+	t.Helper()
+	orig := authRetryBackoff
+	authRetryBackoff = steps
+	t.Cleanup(func() { authRetryBackoff = orig })
+}
+
+func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestAuthRecheckRecoversAfterTransientFailures(t *testing.T) {
+	withShortAuthBackoff(t, []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+	e, countMethod := newMonitorEnvWithEnv(t, "FAKE_AGY_AUTH_MODE=network,proxy_502,ok")
+	account := e.p.Account("a")
+
+	_, err := e.monitor.Refresh(context.Background(), account)
+	if !agy.IsUncertainAuthError(err) {
+		t.Fatalf("Refresh err = %v, want ErrAuthUncertain", err)
+	}
+	// Immediately after uncertain error: not disabled, out of rotation.
+	if st := account.Status(); st.Disabled != "" || st.AuthRecheck == "" || account.InRotation() {
+		t.Fatalf("initial status = %+v, inRotation = %v", st, account.InRotation())
+	}
+
+	// Background retries run: attempt 1 hits proxy_502, attempt 2 succeeds.
+	waitFor(t, 5*time.Second, "account to recover into rotation", func() bool {
+		return account.InRotation() && account.Status().AuthRecheck == "" && account.Status().Disabled == ""
+	})
+	if got := countMethod("session/new"); got != 3 {
+		t.Fatalf("session/new calls = %d, want 3 (1 initial + 2 retries)", got)
+	}
+	if q, ok := e.monitor.Latest(account.ID()); !ok || len(q.Groups) == 0 || q.Err != "" {
+		t.Fatalf("quota after recovery = %+v (ok=%v)", q, ok)
+	}
+}
+
+func TestAuthRecheckDisablesOnExhaustedRetries(t *testing.T) {
+	withShortAuthBackoff(t, []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+	e, countMethod := newMonitorEnvWithEnv(t, "FAKE_AGY_AUTH_MODE=proxy_502")
+	account := e.p.Account("a")
+
+	_, err := e.monitor.Refresh(context.Background(), account)
+	if !agy.IsUncertainAuthError(err) {
+		t.Fatalf("Refresh err = %v, want ErrAuthUncertain", err)
+	}
+
+	waitFor(t, 5*time.Second, "account to disable after 5 retries", func() bool {
+		st := account.Status()
+		return st.Disabled != "" && st.AuthRecheck == ""
+	})
+	if got := countMethod("session/new"); got != 6 {
+		t.Fatalf("session/new calls = %d, want 6 (1 initial + 5 retries)", got)
+	}
+}
+
+func TestAuthRecheckStopsImmediatelyOnDefiniteFailure(t *testing.T) {
+	withShortAuthBackoff(t, []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
+	e, countMethod := newMonitorEnvWithEnv(t, "FAKE_AGY_AUTH_MODE=network,invalid_grant")
+	account := e.p.Account("a")
+
+	_, err := e.monitor.Refresh(context.Background(), account)
+	if !agy.IsUncertainAuthError(err) {
+		t.Fatalf("Refresh err = %v, want ErrAuthUncertain", err)
+	}
+
+	waitFor(t, 5*time.Second, "account to disable on definite invalid_grant", func() bool {
+		st := account.Status()
+		return st.Disabled != "" && st.AuthRecheck == ""
+	})
+	if got := countMethod("session/new"); got != 2 {
+		t.Fatalf("session/new calls = %d, want 2 (1 initial + 1 definite retry)", got)
+	}
+}
+
+func TestAuthRecheckIgnoresSampleRunningAndNeverDowngradesDisabled(t *testing.T) {
+	withShortAuthBackoff(t, []time.Duration{time.Hour, time.Hour, time.Hour, time.Hour, time.Hour})
+	authFile := filepath.Join(t.TempDir(), "auth-mode")
+	if err := os.WriteFile(authFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e, _ := newMonitorEnvWithEnv(t, "FAKE_AGY_AUTH_FILE="+authFile)
+	ctx := context.Background()
+	account := e.p.Account("a")
+
+	// Start a live language server first so SampleRunning can reach it.
+	proc, err := account.Proc(ctx, e.monitor.cfg.Profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := proc.NewSession(ctx, agy.SessionSpec{Cwd: account.Workspace()}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Put account into authRecheck (e.g. triggered by gateway hitting network error).
+	if err := os.WriteFile(authFile, []byte("network"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.monitor.RecheckAuth(account, agy.ErrAuthUncertain)
+	if account.InRotation() || account.Status().AuthRecheck == "" {
+		t.Fatalf("expected authRecheck active: %+v", account.Status())
+	}
+
+	// SampleRunning against the already-running LS must NOT clear authRecheck.
+	e.monitor.SampleRunning(ctx, account)
+	if account.InRotation() || account.Status().AuthRecheck == "" {
+		t.Fatalf("SampleRunning cleared authRecheck: %+v", account.Status())
+	}
+
+	// Manual Refresh while still failing forces ProbeLanguageServer and stays in authRecheck.
+	if _, err := e.monitor.Refresh(ctx, account); !agy.IsUncertainAuthError(err) {
+		t.Fatalf("Refresh during network failure = %v, want ErrAuthUncertain", err)
+	}
+	if st := account.Status(); st.AuthRecheck == "" || st.Disabled != "" {
+		t.Fatalf("status after failed Refresh = %+v", st)
+	}
+
+	// Manual Refresh once auth recovers clears authRecheck and cancels pending timer.
+	if err := os.WriteFile(authFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.monitor.Refresh(ctx, account); err != nil {
+		t.Fatalf("Refresh after recovery: %v", err)
+	}
+	if st := account.Status(); !account.InRotation() || st.AuthRecheck != "" || st.Disabled != "" {
+		t.Fatalf("status after recovery = %+v", st)
+	}
+
+	// A disabled account hitting an uncertain error on Refresh must stay disabled.
+	account.Disable(agy.ErrAuthRequired)
+	if err := os.WriteFile(authFile, []byte("network"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.monitor.Refresh(ctx, account); !agy.IsUncertainAuthError(err) {
+		t.Fatalf("Refresh on disabled with network err = %v", err)
+	}
+	if st := account.Status(); st.Disabled == "" || st.AuthRecheck != "" {
+		t.Fatalf("disabled account downgraded to authRecheck: %+v", st)
+	}
+}
+
+func TestAuthRecheckCancelledByRunExit(t *testing.T) {
+	withShortAuthBackoff(t, []time.Duration{time.Hour})
+	e, _ := newMonitorEnvWithEnv(t, "FAKE_AGY_AUTH_MODE=network")
+	account := e.p.Account("a")
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		e.monitor.Run(runCtx)
+		close(done)
+	}()
+
+	e.monitor.RecheckAuth(account, agy.ErrAuthUncertain)
+	e.monitor.mu.Lock()
+	activeBefore := len(e.monitor.rechecks)
+	e.monitor.mu.Unlock()
+	if activeBefore != 1 {
+		t.Fatalf("active rechecks before cancel = %d, want 1", activeBefore)
+	}
+
+	cancel()
+	<-done
+
+	e.monitor.mu.Lock()
+	activeAfter := len(e.monitor.rechecks)
+	e.monitor.mu.Unlock()
+	if activeAfter != 0 {
+		t.Fatalf("active rechecks after Run exit = %d, want 0", activeAfter)
 	}
 }

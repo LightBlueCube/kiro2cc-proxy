@@ -272,6 +272,18 @@ func (p *Proc) listenPort(kind string, pid int) (string, error) {
 
 // readLog reads the newest <kind>-<ts>-<pid>.log; pids may repeat over time.
 func (p *Proc) readLog(kind string, pid int) (string, error) {
+	path, err := p.newestLogPath(kind, pid)
+	if err != nil {
+		return "", err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func (p *Proc) newestLogPath(kind string, pid int) (string, error) {
 	pattern := filepath.Join(p.cfg.GeminiDir, "antigravity-cli", "log", fmt.Sprintf("%s-*-%d.log", kind, pid))
 	matches, err := filepath.Glob(pattern)
 	if err != nil {
@@ -280,9 +292,5 @@ func (p *Proc) readLog(kind string, pid int) (string, error) {
 	if len(matches) == 0 {
 		return "", fmt.Errorf("no %s log for pid %d", kind, pid)
 	}
-	raw, err := os.ReadFile(matches[len(matches)-1])
-	if err != nil {
-		return "", err
-	}
-	return string(raw), nil
+	return matches[len(matches)-1], nil
 }

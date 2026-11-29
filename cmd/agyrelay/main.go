@@ -169,6 +169,7 @@ func runServe(args []string) error {
 			_, err := monitor.Refresh(ctx, account)
 			return err
 		},
+		RecheckAuth:          monitor.RecheckAuth,
 		KeepForQuota:         monitor.KeepForQuota,
 		RefuseHarnessPrompts: settings.RefuseHarnessPrompts,
 		HarnessSignatures:    settings.HarnessSignatures,

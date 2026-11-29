@@ -5,6 +5,7 @@ package usage
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -17,7 +18,20 @@ import (
 // Sampling never starts agy; Refresh does.
 const sampleEvery = 5 * time.Minute
 
-const sampleTimeout = 30 * time.Second
+const (
+	sampleTimeout      = 30 * time.Second
+	authRecheckTimeout = time.Minute
+)
+
+// authRetryBackoff is the wait before each background sign-in recheck probe
+// after an uncertain -32000 failure. A variable for tests.
+var authRetryBackoff = []time.Duration{
+	10 * time.Second,
+	30 * time.Second,
+	5 * time.Minute,
+	10 * time.Minute,
+	10 * time.Minute,
+}
 
 // AccountQuota is an account's latest sample.
 type AccountQuota struct {
@@ -42,6 +56,11 @@ type MonitorConfig struct {
 	Log      *slog.Logger
 }
 
+type authRecheckJob struct {
+	epoch  uint64
+	cancel context.CancelFunc
+}
+
 type Monitor struct {
 	cfg MonitorConfig
 
@@ -54,11 +73,19 @@ type Monitor struct {
 	latest map[string]AccountQuota
 	// settles holds by account the timer of SettleSoon.
 	settles map[string]*time.Timer
-	onQuota func(accountID string, q AccountQuota)
+	// rechecks holds by account the active background auth recheck loop.
+	rechecks map[string]authRecheckJob
+	stopped  bool
+	onQuota  func(accountID string, q AccountQuota)
 }
 
 func NewMonitor(cfg MonitorConfig) *Monitor {
-	return &Monitor{cfg: cfg, latest: map[string]AccountQuota{}, settles: map[string]*time.Timer{}}
+	return &Monitor{
+		cfg:      cfg,
+		latest:   map[string]AccountQuota{},
+		settles:  map[string]*time.Timer{},
+		rechecks: map[string]authRecheckJob{},
+	}
 }
 
 // SetOnQuota registers a callback invoked outside sampleMu after each
@@ -72,6 +99,7 @@ func (m *Monitor) SetOnQuota(fn func(accountID string, q AccountQuota)) {
 // Run samples every account with a running agy until ctx ends, and
 // retires stale pending requests that never saw a quota drop.
 func (m *Monitor) Run(ctx context.Context) {
+	defer m.stopAllRechecks()
 	m.expirePending(ctx)
 	ticker := time.NewTicker(sampleEvery)
 	defer ticker.Stop()
@@ -189,32 +217,147 @@ func withLanguageServer(procs []*agy.Proc) (*agy.Proc, error) {
 }
 
 // Refresh samples the account now, starting agy and its language server
-// when needed. An account whose sign-in agy refuses leaves rotation, as
-// when a request meets that, until a new sign-in or successful refresh
-// restores it.
+// when needed. A confirmed sign-in failure disables the account; an uncertain
+// -32000 failure moves it out of rotation for background rechecks.
 func (m *Monitor) Refresh(ctx context.Context, account *pool.Account) (AccountQuota, error) {
-	q, authOK, err := m.tryRefresh(ctx, account, cooldownRefresh)
-	finishRefresh(account, authOK, err)
+	q, authOK, err := m.tryRefresh(ctx, account, cooldownRefresh, false)
+	m.finishRefresh(account, authOK, err)
 	return q, err
 }
 
-func finishRefresh(account *pool.Account, authOK bool, err error) {
+func (m *Monitor) finishRefresh(account *pool.Account, authOK bool, err error) {
 	switch {
 	case agy.IsAuthError(err):
+		m.CancelAuthRecheck(account.ID())
 		account.Disable(err)
+	case agy.IsUncertainAuthError(err):
+		m.RecheckAuth(account, err)
 	case err == nil || (authOK && account.Status().Verify):
+		m.CancelAuthRecheck(account.ID())
+		account.ClearAuthRecheck(0)
 		account.Enable()
+	case authOK && account.Status().AuthRecheck != "":
+		// ProbeLanguageServer succeeded, so sign-in itself is verified even if
+		// the quota RPC hit a separate error.
+		m.CancelAuthRecheck(account.ID())
+		account.ClearAuthRecheck(0)
 	}
+}
+
+// RecheckAuth moves an active account out of rotation after an uncertain
+// -32000 sign-in failure and probes its sign-in in the background with
+// incremental backoff. Already-disabled or already-rechecking accounts are
+// left unchanged.
+func (m *Monitor) RecheckAuth(account *pool.Account, reason error) {
+	epoch, started := account.BeginAuthRecheck(reason)
+	if !started {
+		return
+	}
+	id := account.ID()
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
+	if old, ok := m.rechecks[id]; ok {
+		old.cancel()
+	}
+	recheckCtx, cancel := context.WithCancel(context.Background())
+	m.rechecks[id] = authRecheckJob{epoch: epoch, cancel: cancel}
+	backoff := slices.Clone(authRetryBackoff)
+	m.mu.Unlock()
+
+	go m.runAuthRecheck(recheckCtx, account, epoch, reason, backoff, cancel)
+}
+
+// CancelAuthRecheck stops any pending background sign-in recheck for id.
+func (m *Monitor) CancelAuthRecheck(id string) {
+	m.mu.Lock()
+	if job, ok := m.rechecks[id]; ok {
+		job.cancel()
+		delete(m.rechecks, id)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Monitor) stopAllRechecks() {
+	m.mu.Lock()
+	m.stopped = true
+	for id, job := range m.rechecks {
+		job.cancel()
+		delete(m.rechecks, id)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Monitor) runAuthRecheck(ctx context.Context, account *pool.Account, epoch uint64, lastErr error, backoff []time.Duration, cancel context.CancelFunc) {
+	id := account.ID()
+	defer func() {
+		cancel()
+		m.mu.Lock()
+		if cur, ok := m.rechecks[id]; ok && cur.epoch == epoch {
+			delete(m.rechecks, id)
+		}
+		m.mu.Unlock()
+	}()
+
+	for attempt, wait := range backoff {
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		if !account.AuthRecheckActive(epoch) {
+			return
+		}
+
+		probeCtx, probeCancel := context.WithTimeout(ctx, authRecheckTimeout)
+		_, authOK, err := m.tryRefresh(probeCtx, account, cooldownRefresh, true)
+		probeCancel()
+
+		if ctx.Err() != nil {
+			return
+		}
+		if !account.AuthRecheckActive(epoch) {
+			return
+		}
+
+		switch {
+		case authOK:
+			// ProbeLanguageServer opened a fresh session, proving the stored
+			// sign-in works even if the follow-up quota call failed separately.
+			account.ClearAuthRecheck(epoch)
+			return
+		case agy.IsAuthError(err):
+			account.DisableIfAuthRecheck(epoch, err)
+			return
+		default:
+			lastErr = err
+			if !account.UpdateAuthRecheck(epoch, err) {
+				return
+			}
+			m.cfg.Log.Warn("background sign-in recheck failed",
+				"account", account.Name(),
+				"attempt", attempt+1,
+				"max_attempts", len(backoff),
+				"err", err)
+		}
+	}
+
+	account.DisableIfAuthRecheck(epoch, lastErr)
 }
 
 // TryRefresh is Refresh that leaves a refused sign-in to the caller, for
 // trying a sign-in the account may not keep.
 func (m *Monitor) TryRefresh(ctx context.Context, account *pool.Account) (AccountQuota, error) {
-	q, _, err := m.tryRefresh(ctx, account, cooldownReplace)
+	q, _, err := m.tryRefresh(ctx, account, cooldownReplace, false)
 	return q, err
 }
 
-func (m *Monitor) tryRefresh(ctx context.Context, account *pool.Account, mode cooldownSyncMode) (AccountQuota, bool, error) {
+func (m *Monitor) tryRefresh(ctx context.Context, account *pool.Account, mode cooldownSyncMode, forceProbe bool) (AccountQuota, bool, error) {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
 	proc, err := account.Proc(ctx, m.cfg.Profile)
@@ -222,7 +365,8 @@ func (m *Monitor) tryRefresh(ctx context.Context, account *pool.Account, mode co
 	var models []agy.ModelInfo
 	if err == nil {
 		spec := agy.SessionSpec{Cwd: account.Workspace()}
-		if account.Status().Disabled != "" || account.Models() == nil {
+		st := account.Status()
+		if forceProbe || st.Disabled != "" || st.AuthRecheck != "" || account.Models() == nil {
 			probe, models, err = proc.ProbeLanguageServer(ctx, spec)
 		} else {
 			probe, models, err = proc.EnsureLanguageServer(ctx, spec)
@@ -460,7 +604,8 @@ func (m *Monitor) Latest(id string) (AccountQuota, bool) {
 	return q, ok
 }
 
-// Forget drops a removed account's sample and pending settle.
+// Forget drops a removed account's sample, pending settle, and any active
+// background auth recheck.
 func (m *Monitor) Forget(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -468,5 +613,9 @@ func (m *Monitor) Forget(id string) {
 	if timer := m.settles[id]; timer != nil {
 		timer.Stop()
 		delete(m.settles, id)
+	}
+	if job, ok := m.rechecks[id]; ok {
+		job.cancel()
+		delete(m.rechecks, id)
 	}
 }

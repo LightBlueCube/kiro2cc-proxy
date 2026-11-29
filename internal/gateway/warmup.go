@@ -77,9 +77,7 @@ func (g *Gateway) runSystemCall(ctx context.Context, account *pool.Account, req 
 	sessionID, models, err := proc.NewSession(ctx, agy.SessionSpec{Cwd: account.Workspace()})
 	if err != nil {
 		g.releaseWarmupSlot(account, req.KeyHash)
-		if agy.IsAuthError(err) {
-			account.Disable(err)
-		}
+		g.handleAuthError(account, err)
 		g.recordWarmup(rec, time.Time{}, nil, "", warmupContextOrUpstreamErr(ctx, err))
 		return "", err
 	}
@@ -166,9 +164,7 @@ func (g *Gateway) runSystemCall(ctx context.Context, account *pool.Account, req 
 	case stuck != nil:
 		convErr = warmupModelFailure(account, req.Group, stuck)
 	case outcome.Err != nil:
-		if agy.IsAuthError(outcome.Err) {
-			account.Disable(outcome.Err)
-		}
+		g.handleAuthError(account, outcome.Err)
 		convErr = warmupContextOrUpstreamErr(ctx, outcome.Err)
 	case outcome.StopReason == agy.StopCancelled:
 		msg := "warmup cancelled"

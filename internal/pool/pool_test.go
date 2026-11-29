@@ -293,3 +293,93 @@ func TestProcCancelsWaitWithoutAbortingSharedStart(t *testing.T) {
 		<-r2.proc.Done()
 	})
 }
+
+func TestAuthRecheckLifecycle(t *testing.T) {
+	p, err := New(Config{TurnsPerAccount: 1, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := p.Add(AccountConfig{Name: "a", Home: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Entering authRecheck takes the account out of rotation without disabling it.
+	epoch, started := a.BeginAuthRecheck(errors.New("proxy 502"))
+	if !started || epoch == 0 {
+		t.Fatalf("BeginAuthRecheck = (%d, %v), want (>0, true)", epoch, started)
+	}
+	if st := a.Status(); st.Disabled != "" || st.AuthRecheck != "proxy 502" {
+		t.Fatalf("status during recheck = %+v", st)
+	}
+	if a.InRotation() || a.Available(GroupGemini) == nil {
+		t.Fatal("rechecking account must be out of rotation and unavailable")
+	}
+	if _, err := p.Pick("u", GroupGemini, nil, nil); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("Pick during recheck = %v, want ErrNoAccount", err)
+	}
+	// Duplicate BeginAuthRecheck keeps the same epoch and reports started=false.
+	epoch2, started2 := a.BeginAuthRecheck(errors.New("second failure"))
+	if started2 || epoch2 != epoch {
+		t.Fatalf("second BeginAuthRecheck = (%d, %v), want (%d, false)", epoch2, started2, epoch)
+	}
+	// Enable() alone must NOT clear authRecheck (prevents SampleRunning false recovery).
+	a.Enable()
+	if !a.AuthRecheckActive(epoch) || a.InRotation() {
+		t.Fatal("Enable() must not clear authRecheck")
+	}
+	// UpdateAuthRecheck updates the reason only for the active epoch.
+	if !a.UpdateAuthRecheck(epoch, errors.New("timeout")) || a.Status().AuthRecheck != "timeout" {
+		t.Fatalf("UpdateAuthRecheck failed: %+v", a.Status())
+	}
+	if a.UpdateAuthRecheck(epoch+99, errors.New("stale")) || a.Status().AuthRecheck != "timeout" {
+		t.Fatal("stale epoch updated authRecheck")
+	}
+
+	// SignedIn clears authRecheck and fences stale epoch DisableIfAuthRecheck.
+	a.SignedIn()
+	if !a.InRotation() || a.Status().AuthRecheck != "" || a.AuthRecheckActive(epoch) {
+		t.Fatalf("after SignedIn: inRotation=%v status=%+v", a.InRotation(), a.Status())
+	}
+	if a.DisableIfAuthRecheck(epoch, errors.New("stale exhausted")) {
+		t.Fatal("stale epoch disabled signed-in account")
+	}
+	if a.Status().Disabled != "" {
+		t.Fatalf("account disabled by stale epoch: %+v", a.Status())
+	}
+
+	// A disabled account must never be downgraded into authRecheck.
+	a.Disable(errors.New("invalid_grant"))
+	if ep, ok := a.BeginAuthRecheck(errors.New("network")); ok || ep != 0 {
+		t.Fatalf("BeginAuthRecheck on disabled = (%d, %v), want (0, false)", ep, ok)
+	}
+	if st := a.Status(); st.Disabled != "invalid_grant" || st.AuthRecheck != "" {
+		t.Fatalf("disabled status altered: %+v", st)
+	}
+
+	// Exhausted recheck transitions cleanly to Disabled.
+	a.Enable()
+	epoch, started = a.BeginAuthRecheck(errors.New("network"))
+	if !started {
+		t.Fatal("expected recheck to start after Enable")
+	}
+	if !a.DisableIfAuthRecheck(epoch, errors.New("still failing")) {
+		t.Fatal("DisableIfAuthRecheck failed on active epoch")
+	}
+	if st := a.Status(); st.Disabled != "still failing" || st.AuthRecheck != "" {
+		t.Fatalf("status after exhausted recheck = %+v", st)
+	}
+
+	// ClearAuthRecheck returns account to rotation when epoch matches (or epoch==0).
+	a.Enable()
+	epoch, started = a.BeginAuthRecheck(errors.New("network"))
+	if !started {
+		t.Fatal("expected recheck to start")
+	}
+	if a.ClearAuthRecheck(epoch + 1) {
+		t.Fatal("stale epoch cleared authRecheck")
+	}
+	if !a.ClearAuthRecheck(epoch) || !a.InRotation() || a.Status().AuthRecheck != "" {
+		t.Fatalf("ClearAuthRecheck failed: inRotation=%v status=%+v", a.InRotation(), a.Status())
+	}
+}

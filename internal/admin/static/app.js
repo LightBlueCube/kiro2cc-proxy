@@ -942,6 +942,7 @@ function accountBadge(a, ready) {
   if (a.paused && a.pause_reason) return h("span", { class: "badge bad", title: a.pause_reason }, t("account.auto_paused"));
   if (a.paused) return h("span", { class: "badge warn" }, t("account.paused"));
   if (a.disabled) return h("span", { class: "badge bad", title: a.disabled }, t("account.needs_signin"));
+  if (a.auth_recheck) return h("span", { class: "badge warn", title: a.auth_recheck }, t("account.rechecking_signin"));
   if (a.blocked) return h("span", { class: "badge bad", title: a.blocked }, t("account.no_proxy"));
   if (a.verify) return h("span", { class: "badge bad" }, t("account.needs_verification"));
   return ready;
@@ -1332,6 +1333,7 @@ views.accounts = container => {
       h("div", { class: "row" }, h("h2", { class: "grow" }, a.name, " ", hashText(a.id)), status(a)),
       a.user ? h("p", {}, `${a.user.email} · ${a.user.tier || a.user.plan}`) : null,
       a.disabled ? h("p", { class: "bad" }, a.disabled) : null,
+      a.auth_recheck ? h("p", { class: "warn" }, t("accounts.auth_recheck", { error: a.auth_recheck })) : null,
       a.blocked ? h("p", { class: "bad" }, a.blocked) : null,
       autoPauseNotice(a),
       verifyNotice(a),
@@ -1350,7 +1352,8 @@ views.accounts = container => {
   }
 
   const outOfRotation = a => a.paused ? (a.pause_reason ? t("account.auto_paused") : t("account.paused"))
-    : a.disabled ? t("account.needs_signin") : a.blocked ? t("account.no_proxy")
+    : a.disabled ? t("account.needs_signin") : a.auth_recheck ? t("account.rechecking_signin")
+    : a.blocked ? t("account.no_proxy")
     : a.verify ? t("account.needs_verification") : "";
 
   const accountHover = accounts => accounts.map(a => joined(a.name, outOfRotation(a))).join("\n");

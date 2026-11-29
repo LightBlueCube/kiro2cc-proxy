@@ -1133,6 +1133,72 @@ func TestRefreshReenablesRecoveredAccount(t *testing.T) {
 	}
 }
 
+func TestAccountsAndWorkersExposeAuthRecheck(t *testing.T) {
+	e := newEnv(t)
+	if err := SetPassword(context.Background(), e.st, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	c := e.client("203.0.113.1")
+	c.login(testPassword)
+
+	authFile := filepath.Join(t.TempDir(), "auth-mode")
+	if err := os.WriteFile(authFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addReply := c.do("POST", "/admin/api/accounts", map[string]any{
+		"name": "main",
+		"env":  []string{agytest.EnvRun + "=1", "FAKE_AGY_AUTH_FILE=" + authFile},
+	}, nil)
+	if addReply.status != http.StatusOK {
+		t.Fatalf("add = %d %s", addReply.status, addReply.raw)
+	}
+	id := addReply.body["id"].(string)
+	t.Cleanup(func() { _, _ = e.ctl.RemoveAccount(context.Background(), id) })
+
+	if r := c.do("POST", "/admin/api/accounts/"+id+"/refresh", nil, nil); r.status != http.StatusOK {
+		t.Fatalf("initial refresh = %d %s", r.status, r.raw)
+	}
+
+	// Simulate an uncertain -32000 failure on refresh; account enters auth_recheck
+	// instead of disabled and leaves rotation.
+	if err := os.WriteFile(authFile, []byte("proxy_502"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.p.Account(id).Restart()
+	if r := c.do("POST", "/admin/api/accounts/"+id+"/refresh", nil, nil); r.status != http.StatusBadGateway {
+		t.Fatalf("refresh on proxy_502 = %d %s", r.status, r.raw)
+	}
+	var accounts []accountView
+	if err := json.Unmarshal([]byte(c.do("GET", "/admin/api/accounts", nil, nil).raw), &accounts); err != nil {
+		t.Fatal(err)
+	}
+	if len(accounts) != 1 || accounts[0].Disabled != "" || !strings.Contains(accounts[0].AuthRecheck, "Bad Gateway") {
+		t.Fatalf("accounts during auth_recheck = %+v", accounts)
+	}
+	var workers workersView
+	if err := json.Unmarshal([]byte(c.do("GET", "/admin/api/workers", nil, nil).raw), &workers); err != nil {
+		t.Fatal(err)
+	}
+	if len(workers.Accounts) != 1 || workers.Accounts[0].Disabled != "" || !strings.Contains(workers.Accounts[0].AuthRecheck, "Bad Gateway") {
+		t.Fatalf("workers during auth_recheck = %+v", workers.Accounts)
+	}
+
+	// Refresh succeeds once the transient error clears, clearing auth_recheck.
+	if err := os.WriteFile(authFile, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := c.do("POST", "/admin/api/accounts/"+id+"/refresh", nil, nil); r.status != http.StatusOK {
+		t.Fatalf("refresh to recover = %d %s", r.status, r.raw)
+	}
+	accounts = nil
+	if err := json.Unmarshal([]byte(c.do("GET", "/admin/api/accounts", nil, nil).raw), &accounts); err != nil {
+		t.Fatal(err)
+	}
+	if len(accounts) != 1 || accounts[0].AuthRecheck != "" || accounts[0].Disabled != "" {
+		t.Fatalf("accounts after recovery = %+v", accounts)
+	}
+}
+
 func TestAgyLogs(t *testing.T) {
 	e := newEnv(t)
 	if err := SetPassword(context.Background(), e.st, testPassword); err != nil {

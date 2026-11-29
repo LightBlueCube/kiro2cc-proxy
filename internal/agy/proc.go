@@ -35,9 +35,6 @@ const (
 	stderrTailBytes  = 8 << 10
 )
 
-// ErrAuthRequired means the account must sign in again.
-var ErrAuthRequired = errors.New("antigravity sign-in required")
-
 // ProcConfig describes one agy acp process.
 type ProcConfig struct {
 	Bin string
@@ -495,15 +492,16 @@ type promptResult struct {
 // session/cancel is never written ahead of session/prompt. There is no request
 // timeout: the turn's inactivity guard governs it.
 func (p *Proc) sendPrompt(ctx context.Context, sessionID string, blocks []ContentBlock) (func() (promptResult, error), error) {
+	cursor := p.snapshotAuthLog(sessionID)
 	pending, err := p.rpc.send(ctx, "session/prompt", map[string]any{"sessionId": sessionID, "prompt": blocks})
 	if err != nil {
-		return nil, authError("session/prompt", err)
+		return nil, p.authError("session/prompt", sessionID, cursor, err)
 	}
 	return func() (promptResult, error) {
 		var result promptResult
 		_, err := pending.wait(ctx, &result, nil)
 		if err != nil {
-			return result, authError("session/prompt", err)
+			return result, p.authError("session/prompt", sessionID, cursor, err)
 		}
 		if result.StopReason == "" {
 			return result, errors.New("session/prompt returned no stopReason")
@@ -520,21 +518,17 @@ func (p *Proc) cancel(sessionID string) {
 }
 
 func (p *Proc) call(ctx context.Context, method string, params, out any) error {
-	return authError(method, p.rpc.Call(ctx, method, params, out))
+	sessionID := sessionIDFromParams(params)
+	cursor := p.snapshotAuthLog(sessionID)
+	return p.authError(method, sessionID, cursor, p.rpc.Call(ctx, method, params, out))
 }
 
 // callLate is call through rpcConn.CallLate.
 func (p *Proc) callLate(ctx context.Context, method string, params, out any, late func(json.RawMessage, bool)) (abandoned bool, err error) {
+	sessionID := sessionIDFromParams(params)
+	cursor := p.snapshotAuthLog(sessionID)
 	abandoned, err = p.rpc.CallLate(ctx, method, params, out, late)
-	return abandoned, authError(method, err)
-}
-
-func authError(method string, err error) error {
-	var rpcErr *RPCError
-	if errors.As(err, &rpcErr) && rpcErr.Code == codeAuthRequired {
-		return fmt.Errorf("%w (%s: %s)", ErrAuthRequired, method, rpcErr.Message)
-	}
-	return err
+	return abandoned, p.authError(method, sessionID, cursor, err)
 }
 
 // subscribe routes the session's live updates to fn until the returned

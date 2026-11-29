@@ -636,6 +636,3 @@ func (t *Turn) settle(outcome Outcome) {
 	default:
 	}
 }
-
-// IsAuthError reports whether err means the account must sign in again.
-func IsAuthError(err error) bool { return errors.Is(err, ErrAuthRequired) }

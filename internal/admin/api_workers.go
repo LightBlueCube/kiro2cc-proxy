@@ -23,6 +23,7 @@ type accountWorkersView struct {
 	Paused      bool          `json:"paused"`
 	PauseReason string        `json:"pause_reason"`
 	Disabled    string        `json:"disabled"`
+	AuthRecheck string        `json:"auth_recheck"`
 	Blocked     string        `json:"blocked"`
 	Verify      bool          `json:"verify"`
 	Turns       int           `json:"turns"`
@@ -122,7 +123,7 @@ func (h *Handler) listWorkers(w http.ResponseWriter, r *http.Request) {
 	out := workersView{Accounts: []accountWorkersView{}, Now: time.Now()}
 	for _, account := range h.pool.Accounts() {
 		st := account.Status()
-		v := accountWorkersView{ID: st.ID, Name: st.Name, Paused: st.Paused, PauseReason: st.PauseReason, Disabled: st.Disabled, Blocked: st.Blocked, Verify: st.Verify, Turns: st.Turns,
+		v := accountWorkersView{ID: st.ID, Name: st.Name, Paused: st.Paused, PauseReason: st.PauseReason, Disabled: st.Disabled, AuthRecheck: st.AuthRecheck, Blocked: st.Blocked, Verify: st.Verify, Turns: st.Turns,
 			Procs: []procView{}, Sessions: sessionsByAccount[st.ID]}
 		workerOf := map[string]int{}
 		for _, proc := range account.LiveProcs() {

@@ -36,6 +36,7 @@ type accountView struct {
 	Priority      int                      `json:"priority"`
 	AllowedModels []string                 `json:"allowed_models"`
 	Disabled      string                   `json:"disabled"`
+	AuthRecheck   string                   `json:"auth_recheck"`
 	Blocked       string                   `json:"blocked"`
 	Verify        bool                     `json:"verify"`
 	VerifyURL     string                   `json:"verify_url"`
@@ -170,7 +171,7 @@ func (h *Handler) listAccounts(w http.ResponseWriter, r *http.Request) {
 		}
 		v := accountView{
 			ID: st.ID, Name: st.Name, Paused: st.Paused, PauseReason: st.PauseReason, Priority: account.Priority(), AllowedModels: allowed,
-			Disabled: st.Disabled, Blocked: st.Blocked, Verify: st.Verify, VerifyURL: st.VerifyURL, Cooldowns: st.Cooldowns,
+			Disabled: st.Disabled, AuthRecheck: st.AuthRecheck, Blocked: st.Blocked, Verify: st.Verify, VerifyURL: st.VerifyURL, Cooldowns: st.Cooldowns,
 			Turns: st.Turns, Procs: st.Procs, Login: h.control.LoginPending(st.ID), EnvNames: []string{},
 		}
 		if rec, ok := records[st.ID]; ok {

@@ -67,6 +67,9 @@ type Config struct {
 	// Refresh, when set, samples an account's quota, starting agy, which
 	// reports the account's model catalog (see refreshUnreported).
 	Refresh func(ctx context.Context, account *pool.Account) error
+	// RecheckAuth, when set, moves account out of rotation after an uncertain
+	// -32000 sign-in error and rechecks it in the background.
+	RecheckAuth func(account *pool.Account, reason error)
 	// KeepForQuota, when set, is asked before an account's last open
 	// session closes, idle since lastUsed: true keeps it open, and agy
 	// running, until the quota shows the account's use. Asked again on
@@ -100,6 +103,7 @@ type Gateway struct {
 	budget        Budget
 	flags         PromptFlags
 	refresh       func(ctx context.Context, account *pool.Account) error
+	recheckAuth   func(account *pool.Account, reason error)
 	keepForQuota  func(ctx context.Context, account *pool.Account, lastUsed time.Time) bool
 	// refreshes holds, by account name, a running refresh or the last one
 	// that left the account without a catalog.
@@ -209,6 +213,7 @@ func New(cfg Config) (*Gateway, error) {
 		budget:        cfg.Budget,
 		flags:         cfg.Flags,
 		refresh:       cfg.Refresh,
+		recheckAuth:   cfg.RecheckAuth,
 		keepForQuota:  cfg.KeepForQuota,
 		refreshes:     map[string]*refreshCall{},
 		stop:          make(chan struct{}),
@@ -743,10 +748,8 @@ func (g *Gateway) finish(at *activeTurn, r *run, w *response, release func() boo
 	if outcome.Err != nil {
 		g.log.Warn("turn failed", "account", accountName, "session", at.sess.id, "err", outcome.Err)
 		g.forget(account, at.sess.id)
-		if agy.IsAuthError(outcome.Err) {
-			at.account.Disable(outcome.Err)
-		}
-		return &attemptFailure{err: &conv.Error{Kind: conv.ErrUpstream, Message: "upstream request failed"}, account: account, accountName: accountName, retry: true, definite: agy.IsAuthError(outcome.Err)}
+		authFailed := g.handleAuthError(at.account, outcome.Err)
+		return &attemptFailure{err: &conv.Error{Kind: conv.ErrUpstream, Message: "upstream request failed"}, account: account, accountName: accountName, retry: true, definite: authFailed}
 	}
 	if outcome.StopReason == agy.StopCancelled {
 		msg := "request cancelled by a newer request for this conversation"
@@ -1194,6 +1197,26 @@ func (g *Gateway) dropSessionLocked(sess *session) {
 	}
 	delete(g.sessions, sess.ref)
 	sess.account.ForgetModelFailure(sess.id)
+}
+
+// handleAuthError handles -32000 auth errors from agy: definite failures
+// disable the account immediately; uncertain failures move it out of rotation
+// and trigger background recheck. It reports whether err was an auth error.
+func (g *Gateway) handleAuthError(account *pool.Account, err error) bool {
+	switch {
+	case agy.IsAuthError(err):
+		account.Disable(err)
+		return true
+	case agy.IsUncertainAuthError(err):
+		if g.recheckAuth != nil {
+			g.recheckAuth(account, err)
+		} else {
+			account.BeginAuthRecheck(err)
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 var errSessionBusy = errors.New("session is starting a turn for another request")

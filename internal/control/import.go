@@ -57,6 +57,9 @@ func (c *Control) ImportSignIn(ctx context.Context, id, pasted string) (Imported
 	switch {
 	case err != nil && account.Status().Verify:
 		account.SignedIn()
+		if c.cfg.Monitor != nil {
+			c.cfg.Monitor.CancelAuthRecheck(id)
+		}
 		return Imported{Verify: true}, nil
 	case err != nil:
 		account.Restart() // its agy holds the rejected token
@@ -66,6 +69,9 @@ func (c *Control) ImportSignIn(ctx context.Context, id, pasted string) (Imported
 		return Imported{}, &InputError{"the token did not sign in: " + err.Error()}
 	}
 	account.SignedIn()
+	if c.cfg.Monitor != nil {
+		c.cfg.Monitor.CancelAuthRecheck(id)
+	}
 	c.resetAccountWarmup(id)
 	c.wakeWarmup()
 	return Imported{Email: q.User.Email}, nil

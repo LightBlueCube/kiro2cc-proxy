@@ -80,11 +80,15 @@ type Account struct {
 	// waiting for tool results is not in it.
 	runs map[any]time.Time
 	// paused is set by the admin or automatically (with pauseReason);
-	// disabled by a failed sign-in; blocked by the control plane (no route
-	// for the account's traffic).
+	// disabled by a confirmed failed sign-in; authRecheck while an uncertain
+	// sign-in failure is being rechecked in the background (authEpoch fences
+	// stale recheck workers); blocked by the control plane (no route for the
+	// account's traffic).
 	paused      bool
 	pauseReason string
 	disabled    error
+	authRecheck error
+	authEpoch   uint64
 	blocked     error
 	// verify is set while Google wants the account's owner to verify the
 	// account; verifyURL is Google's page for that ("" when it named none).
@@ -131,6 +135,7 @@ type Status struct {
 	Paused      bool
 	PauseReason string
 	Disabled    string
+	AuthRecheck string
 	Blocked     string
 	// Verify is set while Google wants the account verified; VerifyURL is
 	// its page for that, "" when it named none.
@@ -231,6 +236,8 @@ func (p *Pool) Remove(id string) error {
 	p.mu.Unlock()
 	a.mu.Lock()
 	a.removed = true
+	a.authRecheck = nil
+	a.authEpoch++
 	name := a.name
 	a.mu.Unlock()
 	// The caller deletes the account's files next; agy must be gone.
@@ -452,7 +459,8 @@ func (a *Account) OldestRun() (since time.Time, ok bool) {
 }
 
 // InRotation reports whether the account is eligible to take traffic
-// (not paused, disabled, blocked, or awaiting owner verification).
+// (not paused, disabled, rechecking sign-in, blocked, or awaiting owner
+// verification).
 func (a *Account) InRotation() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -460,7 +468,7 @@ func (a *Account) InRotation() bool {
 }
 
 func (a *Account) inRotationLocked() bool {
-	return !a.paused && a.disabled == nil && a.blocked == nil && !a.verify
+	return !a.paused && a.disabled == nil && a.authRecheck == nil && a.blocked == nil && !a.verify
 }
 
 // Available reports why the account cannot serve group now (nil = usable).
@@ -514,6 +522,9 @@ func (a *Account) unavailableLocked(group string) error {
 	}
 	if a.disabled != nil {
 		return a.disabled
+	}
+	if a.authRecheck != nil {
+		return a.authRecheck
 	}
 	if a.blocked != nil {
 		return a.blocked
@@ -818,16 +829,20 @@ func (a *Account) ForgetModelFailure(session string) {
 func (a *Account) Disable(reason error) {
 	a.mu.Lock()
 	a.disabled = reason
+	a.authRecheck = nil
+	a.authEpoch++
 	name := a.name
 	a.mu.Unlock()
 	a.pool.log.Error("account disabled", "account", name, "reason", reason)
 }
 
-// SignedIn returns a disabled account to rotation after a new sign-in.
-// Its processes are killed so the next turn starts with the new token.
+// SignedIn returns a disabled or rechecking account to rotation after a new
+// sign-in. Its processes are killed so the next turn starts with the new token.
 func (a *Account) SignedIn() {
 	a.mu.Lock()
 	a.disabled = nil
+	a.authRecheck = nil
+	a.authEpoch++
 	name := a.name
 	a.mu.Unlock()
 	a.killProcs()
@@ -836,15 +851,98 @@ func (a *Account) SignedIn() {
 
 // Enable returns a disabled account to rotation when its sign-in works
 // again (e.g. after a transient auth error), keeping running processes.
+// It does not clear an active background sign-in recheck: only a probe-verified
+// refresh (ClearAuthRecheck) or a new sign-in (SignedIn) does.
 func (a *Account) Enable() {
 	a.mu.Lock()
 	wasDisabled := a.disabled != nil
 	a.disabled = nil
+	if wasDisabled {
+		a.authEpoch++
+	}
 	name := a.name
 	a.mu.Unlock()
 	if wasDisabled {
 		a.pool.log.Info("account re-enabled", "account", name)
 	}
+}
+
+// BeginAuthRecheck takes an active account out of rotation while its sign-in
+// is rechecked in the background after an uncertain -32000 failure. It returns
+// (epoch, true) only when transitioning into recheck; an already disabled,
+// removed, or already-rechecking account returns started=false.
+func (a *Account) BeginAuthRecheck(reason error) (uint64, bool) {
+	a.mu.Lock()
+	if a.removed || a.disabled != nil {
+		a.mu.Unlock()
+		return 0, false
+	}
+	if a.authRecheck != nil {
+		epoch := a.authEpoch
+		a.mu.Unlock()
+		return epoch, false
+	}
+	a.authRecheck = reason
+	a.authEpoch++
+	epoch := a.authEpoch
+	name := a.name
+	a.mu.Unlock()
+	a.pool.log.Warn("account sign-in check failed; out of rotation for background recheck", "account", name, "reason", reason)
+	return epoch, true
+}
+
+// AuthRecheckActive reports whether epoch is still the active recheck cycle.
+func (a *Account) AuthRecheckActive(epoch uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.removed && a.authEpoch == epoch && a.authRecheck != nil && a.disabled == nil
+}
+
+// UpdateAuthRecheck updates the recorded recheck failure reason while epoch is
+// still active. It returns false when the recheck was superseded or ended.
+func (a *Account) UpdateAuthRecheck(epoch uint64, reason error) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.removed || a.authEpoch != epoch || a.authRecheck == nil || a.disabled != nil {
+		return false
+	}
+	a.authRecheck = reason
+	return true
+}
+
+// ClearAuthRecheck returns an account from background sign-in recheck to
+// rotation after a probe-verified refresh succeeded. When epoch > 0, it only
+// clears if epoch is still current.
+func (a *Account) ClearAuthRecheck(epoch uint64) bool {
+	a.mu.Lock()
+	if a.authRecheck == nil || (epoch != 0 && a.authEpoch != epoch) {
+		a.mu.Unlock()
+		return false
+	}
+	a.authRecheck = nil
+	a.authEpoch++
+	name := a.name
+	a.mu.Unlock()
+	a.pool.log.Info("account sign-in recheck succeeded; back in rotation", "account", name)
+	return true
+}
+
+// DisableIfAuthRecheck disables the account when epoch is still the active
+// background recheck cycle (e.g. retries exhausted or a probe confirmed a
+// definite sign-in failure).
+func (a *Account) DisableIfAuthRecheck(epoch uint64, reason error) bool {
+	a.mu.Lock()
+	if a.removed || a.authEpoch != epoch || a.authRecheck == nil || a.disabled != nil {
+		a.mu.Unlock()
+		return false
+	}
+	a.authRecheck = nil
+	a.disabled = reason
+	a.authEpoch++
+	name := a.name
+	a.mu.Unlock()
+	a.pool.log.Error("account disabled after sign-in recheck failed", "account", name, "reason", reason)
+	return true
 }
 
 func (a *Account) SetPaused(paused bool) {
@@ -920,6 +1018,9 @@ func (a *Account) Status() Status {
 	st := Status{ID: a.id, Name: a.name, Paused: a.paused, PauseReason: a.pauseReason, Turns: a.turns, Cooldowns: map[string]time.Time{}}
 	if a.disabled != nil {
 		st.Disabled = a.disabled.Error()
+	}
+	if a.authRecheck != nil {
+		st.AuthRecheck = a.authRecheck.Error()
 	}
 	if a.blocked != nil {
 		st.Blocked = a.blocked.Error()

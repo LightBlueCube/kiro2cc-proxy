@@ -179,6 +179,7 @@ func TestWarmupRefusesOutOfRotationAndAbortsIfPausedDuringOpen(t *testing.T) {
 		{"paused", func() { account.SetPaused(true) }, func() { account.SetPaused(false) }},
 		{"auto_paused", func() { account.PauseWithReason("banned") }, func() { account.SetPaused(false) }},
 		{"disabled", func() { account.Disable(errors.New("sign in")) }, func() { account.Enable() }},
+		{"authRecheck", func() { account.BeginAuthRecheck(errors.New("proxy 502")) }, func() { account.ClearAuthRecheck(0) }},
 		{"blocked", func() { account.SetBlocked(errors.New("no proxy")) }, func() { account.SetBlocked(nil) }},
 		{"verify", func() { account.SetVerification(true, "https://accounts.google.com/v") }, func() { account.SetVerification(false, "") }},
 	}

@@ -67,6 +67,13 @@
 //	                a duration: initialize takes that long
 //	FAKE_AGY_CONFIG_DELAY
 //	                a duration: session/set_config_option takes that long
+//	FAKE_AGY_AUTH_MODE
+//	                comma-separated auth modes for session/new and reopen
+//	                (ok, network, proxy_502, timeout, oauth_503, unknown,
+//	                invalid_grant, no_token); holds on the last entry
+//	FAKE_AGY_AUTH_FILE
+//	                file read on each session/new and reopen for the current
+//	                auth mode (overrides FAKE_AGY_AUTH_MODE)
 package agytest
 
 import (
@@ -212,13 +219,14 @@ func login() {
 // RefreshToken is the imported refresh token the fake accepts.
 const RefreshToken = "1//fake-refresh-token"
 
-// signedIn mirrors agy's check of an imported sign-in: with a token file,
-// session/new needs its refresh token and auth_method "consumer". Without
-// one the fake counts as signed in, as before imports existed.
-func (f *fake) signedIn() bool {
+// checkTokenFile mirrors agy's check of an imported sign-in: with a token file,
+// session/new needs its refresh token and auth_method "consumer". Without one
+// the fake counts as signed in, as before imports existed. When invalid, it
+// writes matching agy 1.5.3 worker auth logs and returns true.
+func (f *fake) checkTokenFile() bool {
 	raw, err := os.ReadFile(filepath.Join(f.geminiDir, "antigravity-cli", "antigravity-oauth-token"))
 	if err != nil {
-		return true
+		return false
 	}
 	var record struct {
 		Token struct {
@@ -226,7 +234,106 @@ func (f *fake) signedIn() bool {
 		} `json:"token"`
 		AuthMethod string `json:"auth_method"`
 	}
-	return json.Unmarshal(raw, &record) == nil && record.Token.RefreshToken == RefreshToken && record.AuthMethod == "consumer"
+	if err := json.Unmarshal(raw, &record); err != nil {
+		f.appendLogs("acp-worker",
+			fmt.Sprintf("keyringAuth: failed to load stored token: %v", err),
+			"Silent sign-in failed; session requests fail with auth_required until the client signs in.",
+		)
+		return true
+	}
+	if record.Token.RefreshToken == "" {
+		f.appendLogs("acp-worker",
+			"keyringAuth: loaded token, expiry=0001-01-01 00:00:00 +0000 UTC expired=true",
+			"token refresh failed: oauth2: token expired and refresh token is not set",
+			"keyringAuth: saved token invalid: oauth2: token expired and refresh token is not set",
+			"Silent sign-in failed; session requests fail with auth_required until the client signs in.",
+		)
+		return true
+	}
+	if record.Token.RefreshToken != RefreshToken || record.AuthMethod != "consumer" {
+		f.appendLogs("acp-worker",
+			"keyringAuth: loaded token, expiry=0001-01-01 00:00:00 +0000 UTC expired=true",
+			`token refresh failed: oauth2: "invalid_grant" "Token has been expired or revoked."`,
+			`keyringAuth: saved token invalid: oauth2: "invalid_grant" "Token has been expired or revoked."`,
+			"Silent sign-in failed; session requests fail with auth_required until the client signs in.",
+		)
+		return true
+	}
+	return false
+}
+
+// checkAuthFail evaluates FAKE_AGY_AUTH_FILE / FAKE_AGY_AUTH_MODE (and, when
+// checkToken is true, the account's token file), writes matching agy 1.5.3
+// worker logs, and reports whether the RPC should fail with -32000.
+func (f *fake) checkAuthFail(checkToken bool) bool {
+	mode := ""
+	if path := os.Getenv("FAKE_AGY_AUTH_FILE"); path != "" {
+		if raw, err := os.ReadFile(path); err == nil {
+			mode = strings.TrimSpace(string(raw))
+		}
+	} else if len(f.authModes) > 0 {
+		f.mu.Lock()
+		idx := min(f.authStep, len(f.authModes)-1)
+		mode = f.authModes[idx]
+		f.authStep++
+		f.mu.Unlock()
+	}
+
+	switch mode {
+	case "", "ok":
+		if checkToken {
+			return f.checkTokenFile()
+		}
+		return false
+	case "network":
+		f.appendLogs("acp-worker",
+			"keyringAuth: loaded token, expiry=0001-01-01 00:00:00 +0000 UTC expired=true",
+			`token refresh failed due to network error: Post "https://oauth2.googleapis.com/token": unexpected EOF`,
+			`keyringAuth: token validation failed due to network error (token may still be valid): Post "https://oauth2.googleapis.com/token": unexpected EOF`,
+			"Silent sign-in failed; session requests fail with auth_required until the client signs in.",
+		)
+		return true
+	case "proxy_502":
+		f.appendLogs("acp-worker",
+			"keyringAuth: loaded token, expiry=0001-01-01 00:00:00 +0000 UTC expired=true",
+			`token refresh failed: Post "https://oauth2.googleapis.com/token": Bad Gateway`,
+			`keyringAuth: saved token invalid: Post "https://oauth2.googleapis.com/token": Bad Gateway`,
+			"Silent sign-in failed; session requests fail with auth_required until the client signs in.",
+		)
+		return true
+	case "timeout":
+		f.appendLogs("acp-worker",
+			"keyringAuth: loaded token, expiry=0001-01-01 00:00:00 +0000 UTC expired=true",
+			"keyringAuth: timed out after 10s, skipping keyring auth",
+			"Silent sign-in failed; session requests fail with auth_required until the client signs in.",
+		)
+		return true
+	case "oauth_503":
+		f.appendLogs("acp-worker",
+			"keyringAuth: loaded token, expiry=0001-01-01 00:00:00 +0000 UTC expired=true",
+			`token refresh failed: oauth2: "temporarily_unavailable" "backend down"`,
+			`keyringAuth: saved token invalid: oauth2: "temporarily_unavailable" "backend down"`,
+			"Silent sign-in failed; session requests fail with auth_required until the client signs in.",
+		)
+		return true
+	case "unknown", "no_log":
+		return true
+	case "invalid_grant":
+		f.appendLogs("acp-worker",
+			"keyringAuth: loaded token, expiry=0001-01-01 00:00:00 +0000 UTC expired=true",
+			`token refresh failed: oauth2: "invalid_grant" "Token has been expired or revoked."`,
+			`keyringAuth: saved token invalid: oauth2: "invalid_grant" "Token has been expired or revoked."`,
+			"Silent sign-in failed; session requests fail with auth_required until the client signs in.",
+		)
+		return true
+	case "no_token":
+		f.appendLogs("acp-worker",
+			"Silent sign-in failed; session requests fail with auth_required until the client signs in.",
+		)
+		return true
+	default:
+		return true
+	}
 }
 
 // Models is the catalog the fake reports.
@@ -258,17 +365,20 @@ type fake struct {
 
 	outMu sync.Mutex
 	out   *bufio.Writer
+	logMu sync.Mutex
 
 	// Delays controlled by FAKE_AGY_*_DELAY.
 	openDelay   time.Duration
 	initDelay   time.Duration
 	configDelay time.Duration
+	authModes   []string
 
 	mu        sync.Mutex
 	sessions  map[string]*fakeSession
 	nextID    int
 	prompts   int
 	prompts3p int
+	authStep  int
 }
 
 type fakeSession struct {
@@ -327,6 +437,11 @@ func Main() {
 	f.openDelay = envDuration("FAKE_AGY_OPEN_DELAY")
 	f.initDelay = envDuration("FAKE_AGY_INIT_DELAY")
 	f.configDelay = envDuration("FAKE_AGY_CONFIG_DELAY")
+	if raw := strings.TrimSpace(os.Getenv("FAKE_AGY_AUTH_MODE")); raw != "" {
+		for _, mode := range strings.Split(raw, ",") {
+			f.authModes = append(f.authModes, strings.TrimSpace(mode))
+		}
+	}
 	// The fake is its own only worker (agy acp --process-per-session).
 	f.appendLog("acp-front", fmt.Sprintf("front: started worker 1 (pid %d)", os.Getpid()))
 	if path := os.Getenv("FAKE_AGY_LOG"); path != "" {
@@ -417,7 +532,7 @@ func (f *fake) handle(msg rpcMessage) {
 			"agentCapabilities": map[string]any{"sessionCapabilities": map[string]any{"resume": map[string]any{}}},
 		})
 	case "session/new":
-		if !f.signedIn() {
+		if f.checkAuthFail(true) {
 			f.fail(msg.ID, -32000, "Authentication required")
 			return
 		}
@@ -432,6 +547,10 @@ func (f *fake) handle(msg rpcMessage) {
 		f.open(id, p, nil)
 		f.reply(msg.ID, map[string]any{"sessionId": id, "models": map[string]any{"availableModels": catalog()}})
 	case "session/resume", "session/load":
+		if f.checkAuthFail(false) {
+			f.fail(msg.ID, -32000, "Authentication required")
+			return
+		}
 		var p sessionParams
 		json.Unmarshal(msg.Params, &p)
 		time.Sleep(f.openDelay)
@@ -528,6 +647,12 @@ func (f *fake) saveLocked(id string, s *fakeSession) {
 
 // appendLog writes a glog-style line to <kind>-<ts>-<pid>.log.
 func (f *fake) appendLog(kind, line string) {
+	f.appendLogs(kind, line)
+}
+
+func (f *fake) appendLogs(kind string, lines ...string) {
+	f.logMu.Lock()
+	defer f.logMu.Unlock()
 	dir := filepath.Join(f.geminiDir, "antigravity-cli", "log")
 	os.MkdirAll(dir, 0o700)
 	file, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("%s-%s-%d.log", kind, f.started, os.Getpid())), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -536,7 +661,12 @@ func (f *fake) appendLog(kind, line string) {
 		os.Exit(1)
 	}
 	defer file.Close()
-	fmt.Fprintf(file, "I%s       1 fake.go:1] %s\n", time.Now().Format("0102 15:04:05.000000"), line)
+	ts := time.Now().Format("0102 15:04:05.000000")
+	var buf bytes.Buffer
+	for _, line := range lines {
+		fmt.Fprintf(&buf, "I%s       1 fake.go:1] %s\n", ts, line)
+	}
+	file.Write(buf.Bytes())
 }
 
 func (f *fake) startLanguageServer() {
