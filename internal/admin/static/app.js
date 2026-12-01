@@ -1216,6 +1216,15 @@ views.accounts = container => {
     return accountBadge(a, h("span", { class: "badge ok" }, t("account.ready")));
   }
 
+  function testDisabledReason(a) {
+    const inactive = outOfRotation(a);
+    if (a.paused) return t("accounts.test.resume_first", { status: inactive });
+    if (inactive) return t("accounts.test.not_ready", { status: inactive });
+    if (allPoolsExhausted(a)) return t("accounts.test.not_ready", { status: t("account.cooling_down") });
+    if (!a.user) return t("accounts.test.not_ready", { status: t("account.not_checked") });
+    return "";
+  }
+
   function poolUsageLine(u) {
     if (!u) return null;
     const since = t("accounts.quota.used_since", { time: fmt.time(u.since) });
@@ -1274,6 +1283,8 @@ views.accounts = container => {
   }
 
   function updateCardControls(entry, a) {
+    const testDisabled = testDisabledReason(a);
+    if (testDisabled) tests.delete(a.id);
     syncCardPanels(entry, a);
     const enc = encodeURIComponent(a.id);
     const act = (label, action, cls) => h("button", {
@@ -1305,7 +1316,11 @@ views.accounts = container => {
     setChildren(entry.actions,
       needsSignin ? signinActions : null,
       act(t("accounts.refresh"), () => api("POST", `accounts/${enc}/refresh`)),
-      tests.has(a.id) ? null : h("button", { onclick: () => { tests.set(a.id, makeTestPanel(a)); refreshCard(a.id); } }, t("accounts.test")),
+      tests.has(a.id) ? null : h("button", {
+        disabled: Boolean(testDisabled),
+        title: testDisabled || null,
+        onclick: () => { tests.set(a.id, makeTestPanel(a)); refreshCard(a.id); },
+      }, t("accounts.test")),
       a.paused ? act(t("accounts.resume"), () => api("POST", `accounts/${enc}/resume`)) : act(t("accounts.pause"), () => api("POST", `accounts/${enc}/pause`)),
       h("button", { "aria-expanded": String(showMore), onclick: toggleMore }, showMore ? t("accounts.less") : t("accounts.more")),
       showMore ? secondaryActions : remove);
@@ -1351,10 +1366,12 @@ views.accounts = container => {
     updateCardControls(entry, a);
   }
 
-  const outOfRotation = a => a.paused ? (a.pause_reason ? t("account.auto_paused") : t("account.paused"))
-    : a.disabled ? t("account.needs_signin") : a.auth_recheck ? t("account.rechecking_signin")
-    : a.blocked ? t("account.no_proxy")
-    : a.verify ? t("account.needs_verification") : "";
+  function outOfRotation(a) {
+    return a.paused ? (a.pause_reason ? t("account.auto_paused") : t("account.paused"))
+      : a.disabled ? t("account.needs_signin") : a.auth_recheck ? t("account.rechecking_signin")
+      : a.blocked ? t("account.no_proxy")
+      : a.verify ? t("account.needs_verification") : "";
+  }
 
   const accountHover = accounts => accounts.map(a => joined(a.name, outOfRotation(a))).join("\n");
   const accountSummary = accounts => accounts[0].name + (accounts.length > 1 ? ` (+${accounts.length - 1})` : "");

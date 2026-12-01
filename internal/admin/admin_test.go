@@ -1866,6 +1866,16 @@ func TestAccountTest(t *testing.T) {
 	if err := json.Unmarshal([]byte(rows.raw), &calls); err != nil || len(calls) != 2 || calls[0]["key"] != "test" || calls[0]["api"] != "" {
 		t.Fatalf("admin test requests = %s, %v", rows.raw, err)
 	}
+
+	acct := e.p.Account(add.body["id"].(string))
+	acct.PauseWithReason("HTTP 403 PERMISSION_DENIED: historical ban message")
+	if r := c.do("POST", path, map[string]any{"model": ""}, nil); r.status != http.StatusBadRequest {
+		t.Fatalf("test of auto-paused account = %d %s, want 400", r.status, r.raw)
+	} else if msg, _ := r.body["error"].(string); !strings.Contains(msg, "not available") ||
+		!strings.Contains(msg, "resume") || strings.Contains(msg, "PERMISSION_DENIED") {
+		t.Fatalf("auto-paused test error = %q, want not-available error without last error", msg)
+	}
+	acct.SetPaused(false)
 }
 
 func TestUsageFiltersRespectSince(t *testing.T) {

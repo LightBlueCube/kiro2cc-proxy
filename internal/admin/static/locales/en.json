@@ -205,6 +205,8 @@
   "accounts.test.auto": "Auto (cheapest by price)",
   "accounts.test.run": "Run",
   "accounts.test.close": "Close",
+  "accounts.test.not_ready": "Account is not ready ({status})",
+  "accounts.test.resume_first": "Account is not ready ({status}); resume it first",
   "accounts.test.result": "{model} ({effort}, {ms} ms)",
   "accounts.proxy": "HTTP proxy",
   "accounts.proxy.edit": "Proxy",

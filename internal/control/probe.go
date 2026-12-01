@@ -38,6 +38,9 @@ func (c *Control) TestAccount(ctx context.Context, id, model string) (AccountTes
 	if account == nil {
 		return AccountTestResult{}, store.ErrNotFound
 	}
+	if reason := unavailableState(account.Status()); reason != "" {
+		return AccountTestResult{}, &InputError{"the account is not available: " + reason}
+	}
 
 	catalog := c.cfg.Gateway.AccountModels(id)
 	if len(catalog) == 0 {
@@ -50,7 +53,10 @@ func (c *Control) TestAccount(ctx context.Context, id, model string) (AccountTes
 
 	group := pool.QuotaGroup(target.model)
 	if err := account.Available(group); err != nil {
-		return AccountTestResult{}, &InputError{fmt.Sprintf("the account cannot serve %s now: %v", target.model, err)}
+		if reason := unavailableState(account.Status()); reason != "" {
+			return AccountTestResult{}, &InputError{"the account is not available: " + reason}
+		}
+		return AccountTestResult{}, &InputError{fmt.Sprintf("the account is not available for %s: %v", target.model, err)}
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, warmupCallTimeout)
@@ -71,6 +77,27 @@ func (c *Control) TestAccount(ctx context.Context, id, model string) (AccountTes
 		return AccountTestResult{}, err
 	}
 	return AccountTestResult{Model: target.model, Slug: target.slug, Effort: target.effort, Reply: reply, Duration: time.Since(started)}, nil
+}
+
+// unavailableState names why an account is not available for a test call
+// without repeating the historical failure that took it out of rotation.
+func unavailableState(st pool.Status) string {
+	switch {
+	case st.Paused && st.PauseReason != "":
+		return "paused automatically; resume it first"
+	case st.Paused:
+		return "paused; resume it first"
+	case st.Disabled != "":
+		return "needs sign-in"
+	case st.AuthRecheck != "":
+		return "rechecking sign-in"
+	case st.Blocked != "":
+		return "no proxy"
+	case st.Verify:
+		return "needs verification"
+	default:
+		return ""
+	}
 }
 
 // pickTestModel resolves model, an id or slug in catalog, to a call target;
