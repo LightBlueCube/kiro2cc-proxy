@@ -90,9 +90,9 @@ func (s *snapshotStore) expired(positions []snapshot) bool {
 	return time.Since(positions[len(positions)-1].UpdatedAt) > s.ttl()
 }
 
-// lookup finds the user's longest position that is a strict prefix of t's
-// body (at least one message must follow it).
-func (s *snapshotStore) lookup(user string, t *transcript) (snapshot, bool) {
+// lookup finds the user's longest position on an allowed account that is a
+// strict prefix of t's body (at least one message must follow it).
+func (s *snapshotStore) lookup(user string, t *transcript, allowAccount func(string) bool) (snapshot, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for n := len(t.body) - 1; n >= 1; n-- {
@@ -100,7 +100,7 @@ func (s *snapshotStore) lookup(user string, t *transcript) (snapshot, bool) {
 		if !ok {
 			continue
 		}
-		if snap, ok := s.positionLocked(ref, n, t.hashes[n]); ok {
+		if snap, ok := s.positionLocked(ref, n, t.hashes[n]); ok && allowAccount(snap.Account) {
 			return snap, true
 		}
 	}

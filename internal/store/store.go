@@ -64,6 +64,7 @@ var migrations = []string{
 		name          TEXT NOT NULL UNIQUE,
 		note          TEXT NOT NULL DEFAULT '',
 		models        TEXT NOT NULL DEFAULT '[]',
+		accounts      TEXT NOT NULL DEFAULT '[]',
 		max_workers   INTEGER,
 		evict_waiting INTEGER NOT NULL DEFAULT 0,
 		auto_retry    INTEGER NOT NULL DEFAULT 0,
@@ -322,6 +323,7 @@ func (s *Store) migrate() error {
 		`UPDATE accounts SET env = '[]' WHERE env = ''`,
 		`UPDATE accounts SET models = '[]' WHERE models = ''`,
 		`UPDATE api_keys SET models = '[]' WHERE models = ''`,
+		`UPDATE api_keys SET accounts = '[]' WHERE accounts = ''`,
 		`UPDATE api_keys SET limits = '{}' WHERE limits = ''`,
 	} {
 		if _, err := tx.Exec(initSQL); err != nil {

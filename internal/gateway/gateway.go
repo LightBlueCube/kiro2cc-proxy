@@ -276,14 +276,34 @@ func (g *Gateway) SetMaxWorkers(n int) {
 	g.closeEvicted(evicted)
 }
 
-// TrimKeyIdle closes idle sessions of keyHash above maxWorkers (0 closes all
-// of the key's idle sessions; nil is unlimited).
-func (g *Gateway) TrimKeyIdle(keyHash string, maxWorkers *int) {
-	if maxWorkers == nil {
+// TrimKeyIdle closes idle sessions of keyHash on disallowed accounts (when
+// allowedAccounts is non-empty) and above maxWorkers (0 closes all of the
+// key's idle sessions; nil is unlimited).
+func (g *Gateway) TrimKeyIdle(keyHash string, maxWorkers *int, allowedAccounts []string) {
+	if maxWorkers == nil && len(allowedAccounts) == 0 {
 		return
 	}
 	g.mu.Lock()
-	evicted := g.evictIdleLocked(keyHash, maxWorkers, nil)
+	var evicted []*activeTurn
+	if len(allowedAccounts) > 0 {
+		for _, sess := range g.sessions {
+			if sess.turn == nil && (!sess.proc.Alive() || !sess.proc.HasSession(sess.id)) {
+				g.dropSessionLocked(sess)
+			}
+		}
+		for {
+			claim := g.evictOldestIdleLocked(func(s *session) bool {
+				return s.user == keyHash && !slices.Contains(allowedAccounts, s.account.ID())
+			})
+			if claim == nil {
+				break
+			}
+			evicted = append(evicted, claim)
+		}
+	}
+	if maxWorkers != nil {
+		evicted = append(evicted, g.evictIdleLocked(keyHash, maxWorkers, nil)...)
+	}
 	g.mu.Unlock()
 	g.closeEvicted(evicted)
 }
@@ -413,11 +433,11 @@ func (g *Gateway) serve(ctx context.Context, caller conv.Caller, req conv.Reques
 	if err := g.checkFlaggedPrompt(t); err != nil {
 		return err
 	}
-	g.refreshUnreported(ctx)
+	g.refreshUnreported(ctx, caller.Accounts)
 	if ctx.Err() != nil {
 		return &conv.Error{Kind: conv.ErrCancelled, Message: "client disconnected"}
 	}
-	offered := g.offered()
+	offered := g.offeredFor(caller.Accounts)
 	model, ok := lookupModel(offered, req.Model, req.Effort)
 	if !ok {
 		return &conv.Error{Kind: conv.ErrUnknownModel, Message: fmt.Sprintf("unknown model %q", req.Model)}
@@ -431,8 +451,8 @@ func (g *Gateway) serve(ctx context.Context, caller conv.Caller, req conv.Reques
 		return err
 	}
 
-	r := &run{user: caller.KeyHash, keyName: caller.Name, maxWorkers: caller.MaxWorkers, evictWaiting: caller.EvictWaiting, req: req, t: t, model: model, offered: offered, group: rec.QuotaGroup, exclude: map[string]bool{}, reuse: true}
-	keys := g.conversationKeys(caller.KeyHash, r.choice(), t)
+	r := &run{user: caller.KeyHash, keyName: caller.Name, accounts: caller.Accounts, maxWorkers: caller.MaxWorkers, evictWaiting: caller.EvictWaiting, req: req, t: t, model: model, offered: offered, group: rec.QuotaGroup, exclude: map[string]bool{}, reuse: true}
+	keys := g.conversationKeys(r)
 	g.applyConversation(r, keys)
 
 	at, failure := g.start(ctx, r)
@@ -568,6 +588,7 @@ func validate(req conv.Request, t *transcript) *conv.Error {
 type run struct {
 	user         string
 	keyName      string
+	accounts     []string
 	maxWorkers   *int
 	evictWaiting bool
 	req          conv.Request
@@ -594,6 +615,10 @@ type run struct {
 }
 
 func (r *run) choice() string { return r.req.Model + "\x00" + r.req.Effort }
+
+func (r *run) allowsAccount(id string) bool {
+	return len(r.accounts) == 0 || slices.Contains(r.accounts, id)
+}
 
 // attemptFailure ends the request's attempt. retry means the account's
 // failure counts toward switching the conversation to another account;

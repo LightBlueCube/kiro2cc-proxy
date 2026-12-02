@@ -28,7 +28,7 @@ const (
 // Backend runs completions.
 type Backend interface {
 	Complete(ctx context.Context, caller conv.Caller, req conv.Request) <-chan conv.Event
-	Models() []conv.ModelInfo
+	ModelsFor(caller conv.Caller) []conv.ModelInfo
 	Spent(ctx context.Context, keyHash string) (float64, error)
 }
 
@@ -47,10 +47,8 @@ func (h *Handler) Models(w http.ResponseWriter, r *http.Request, caller conv.Cal
 		OwnedBy string `json:"owned_by"`
 	}
 	data := []model{}
-	for _, m := range h.backend.Models() {
-		if caller.Allows(m.ID) {
-			data = append(data, model{ID: m.ID, Object: "model", OwnedBy: "antigravity"})
-		}
+	for _, m := range h.backend.ModelsFor(caller) {
+		data = append(data, model{ID: m.ID, Object: "model", OwnedBy: "antigravity"})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }

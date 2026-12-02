@@ -32,7 +32,12 @@ func (b *stubBackend) Complete(_ context.Context, _ conv.Caller, req conv.Reques
 	return out
 }
 
-func (b *stubBackend) Models() []conv.ModelInfo                           { return []conv.ModelInfo{{ID: "m"}} }
+func (b *stubBackend) ModelsFor(caller conv.Caller) []conv.ModelInfo {
+	if !caller.Allows("m") {
+		return nil
+	}
+	return []conv.ModelInfo{{ID: "m"}}
+}
 func (b *stubBackend) Spent(_ context.Context, _ string) (float64, error) { return b.spent, nil }
 
 func post(t *testing.T, serve func(http.ResponseWriter, *http.Request, conv.Caller), body string) *httptest.ResponseRecorder {
@@ -589,7 +594,7 @@ func (b *blockingBackend) Complete(ctx context.Context, _ conv.Caller, _ conv.Re
 	return out
 }
 
-func (b *blockingBackend) Models() []conv.ModelInfo                           { return []conv.ModelInfo{{ID: "m"}} }
+func (b *blockingBackend) ModelsFor(conv.Caller) []conv.ModelInfo             { return []conv.ModelInfo{{ID: "m"}} }
 func (b *blockingBackend) Spent(_ context.Context, _ string) (float64, error) { return 0, nil }
 
 // padJSONTo512WithNewline pads a JSON object with trailing spaces inside its

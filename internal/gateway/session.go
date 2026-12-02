@@ -44,9 +44,9 @@ func (g *Gateway) start(ctx context.Context, r *run) (*activeTurn, *attemptFailu
 		if ctx.Err() != nil {
 			return nil, cancelledFailure()
 		}
-		snap, ok := g.anchoredSnapshot(r.t)
+		snap, ok := g.anchoredSnapshot(r.t, r.allowsAccount)
 		if !ok {
-			snap, ok = g.snaps.lookup(r.user, r.t)
+			snap, ok = g.snaps.lookup(r.user, r.t, r.allowsAccount)
 		}
 		if !ok {
 			return g.startFresh(ctx, r, ReplayNoSnapshot)
@@ -430,6 +430,10 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 			return nil, cancelledFailure()
 		}
 		for _, a := range g.pool.Accounts() {
+			if !r.allowsAccount(a.ID()) {
+				r.exclude[a.ID()] = true
+				continue
+			}
 			if r.exclude[a.ID()] {
 				continue
 			}
@@ -454,7 +458,7 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 		if err != nil {
 			// Catalogs that sessions just reported may show no account
 			// has the model, as the fallback list had promised.
-			if _, offered := lookupModel(g.offered(), r.req.Model, r.req.Effort); !offered {
+			if _, offered := lookupModel(g.offeredFor(r.accounts), r.req.Model, r.req.Effort); !offered {
 				return nil, &attemptFailure{err: &conv.Error{Kind: conv.ErrUnknownModel, Message: fmt.Sprintf("unknown model %q", r.req.Model)}}
 			}
 			g.log.Warn("no account available for request", "model", r.req.Model, "err", err, "lacking", lacking)
@@ -524,6 +528,9 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 // checkAccount verifies that accountID exists, offers r's model, and can serve
 // r.group right now.
 func (g *Gateway) checkAccount(accountID string, r *run) (*pool.Account, string, string, *accountError) {
+	if !r.allowsAccount(accountID) {
+		return nil, "", "", newAccountError("the account holding this conversation is unavailable", true, fmt.Errorf("account %s is not allowed for this key", accountID))
+	}
 	account := g.pool.Account(accountID)
 	if account == nil {
 		return nil, "", "", newAccountError("the account holding this conversation was removed", true, fmt.Errorf("account %s is no longer configured", accountID))
@@ -600,10 +607,10 @@ func (g *Gateway) tryPickAccount(r *run) (*pool.Account, error) {
 		idle[id] = cur
 	}
 	exclude := r.exclude
-	if r.pin != "" {
+	if r.pin != "" || len(r.accounts) > 0 {
 		exclude = maps.Clone(r.exclude)
 		for _, account := range g.pool.Accounts() {
-			if account.ID() != r.pin {
+			if !r.allowsAccount(account.ID()) || (r.pin != "" && account.ID() != r.pin) {
 				exclude[account.ID()] = true
 			}
 		}
@@ -779,7 +786,7 @@ func (g *Gateway) pickParkedForAccount(r *run) *activeTurn {
 	}
 	eligible := map[string]int{} // accountID → priority
 	for _, a := range g.pool.Accounts() {
-		if r.exclude[a.ID()] || (r.pin != "" && a.ID() != r.pin) {
+		if !r.allowsAccount(a.ID()) || r.exclude[a.ID()] || (r.pin != "" && a.ID() != r.pin) {
 			continue
 		}
 		if a.Available(r.group) == nil {

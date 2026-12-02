@@ -1454,7 +1454,7 @@ func TestShortQuotaWaitIsPassedThrough(t *testing.T) {
 	if limited.err == nil || limited.err.Kind != conv.ErrQuota || limited.err.HTTPStatus != 0 || limited.err.RetryAfterSeconds != 15 || limited.err.Message != agytest.QuotaError {
 		t.Fatalf("limited = %+v, want Google's 429 with its 15 s and no notice", limited.err)
 	}
-	keys := h.gw.conversationKeys(testCaller(name).KeyHash, req.Model+"\x00", newTranscript(req.Messages))
+	keys := h.gw.conversationKeys(&run{user: testCaller(name).KeyHash, req: req, t: newTranscript(req.Messages)})
 	if _, ok := h.gw.conversations.get(keys); ok {
 		t.Fatal("a passed-through 429 left a failure state")
 	}
@@ -1625,8 +1625,8 @@ func TestDueConversationStaysWhenNoOtherAccountCanServe(t *testing.T) {
 	req := conv.Request{Model: "gemini-3.8-flash", Messages: messages}
 
 	// The conversation used up its retries on acct0.
-	r := &run{req: req, model: modelChoice{id: "gemini-3.8-flash"}}
-	keys := h.gw.conversationKeys(testCaller(name).KeyHash, r.choice(), newTranscript(messages))
+	r := &run{user: testCaller(name).KeyHash, req: req, t: newTranscript(messages), model: modelChoice{id: "gemini-3.8-flash"}}
+	keys := h.gw.conversationKeys(r)
 	h.gw.conversations.put(keys, conversationState{account: h.p.Account("acct0").ID(), failures: failuresBeforeSwitch})
 
 	h.p.Account("acct1").SetPaused(true)
@@ -3290,7 +3290,7 @@ func TestWorkerLimitsAndIdleEviction(t *testing.T) {
 	// Lowering alice's cap to 1 trims her second idle worker at once.
 	one := 1
 	alice.MaxWorkers = &one
-	h.gw.TrimKeyIdle(alice.KeyHash, alice.MaxWorkers)
+	h.gw.TrimKeyIdle(alice.KeyHash, alice.MaxWorkers, nil)
 	if got := h.gw.Sessions(); len(got) != 1 {
 		t.Fatalf("sessions after TrimKeyIdle(1) = %+v, want 1", got)
 	}
@@ -3445,7 +3445,7 @@ func TestEvictOldestWaitingWorkerWhenFull(t *testing.T) {
 		// Running turns are never evicted even when EvictWaiting is enabled.
 		one := 1
 		bot.MaxWorkers = &one
-		h.gw.TrimKeyIdle(bot.KeyHash, bot.MaxWorkers)
+		h.gw.TrimKeyIdle(bot.KeyHash, bot.MaxWorkers, nil)
 		hangCtx, cancelHang := context.WithCancel(ctx)
 		hangDone := make(chan result, 1)
 		go func() {
@@ -4538,6 +4538,184 @@ func TestUncertainAuthTriggersRecheckAndSwitchesBoundConversation(t *testing.T) 
 		}
 		if recs := h.records.all(t, 3); recs[2].Account != "acct1" || recs[2].ReplayReason != ReplaySwitchDefinite {
 			t.Fatalf("switched record = %+v, want acct1 with %q", recs[2], ReplaySwitchDefinite)
+		}
+	})
+}
+
+func TestKeyAllowedAccounts(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("isolates_refresh_models_routing_and_anchors", func(t *testing.T) {
+		catalogs := map[string][]agy.ModelInfo{
+			"acct0": {
+				{ModelID: "gemini-3.8-flash-low", Name: "Gemini 3.8 Flash (Low)"},
+				{ModelID: "claude-opus-5-5-high", Name: "Claude Opus 5.5 (High)"},
+			},
+			"acct1": {
+				{ModelID: "gemini-3.8-flash-low", Name: "Gemini 3.8 Flash (Low)"},
+			},
+			"acct2": {
+				{ModelID: "gemini-3.8-flash-low", Name: "Gemini 3.8 Flash (Low)"},
+			},
+		}
+		h := newHarness(t, 3, map[int][]string{
+			0: {"FAKE_AGY_MODELS=gemini-3.8-flash-low,claude-opus-5-5-high"},
+			1: {"FAKE_AGY_MODELS=gemini-3.8-flash-low"},
+			2: {"FAKE_AGY_MODELS=gemini-3.8-flash-low"},
+		})
+		acct0, acct2 := h.p.Account("acct0"), h.p.Account("acct2")
+		acct0.SetRouting(10, nil) // highest priority, must still be ignored by acct1-pinned key
+
+		var mu sync.Mutex
+		refreshed := map[string]int{}
+		h.gw.refresh = func(_ context.Context, account *pool.Account) error {
+			mu.Lock()
+			refreshed[account.ID()]++
+			mu.Unlock()
+			account.SetModels(catalogs[account.ID()])
+			return nil
+		}
+
+		debugKey := conv.Caller{KeyHash: "hash-debug", Name: "debug", Accounts: []string{"acct1"}}
+
+		// First request on debugKey refreshes only acct1 and routes to acct1.
+		first := h.completeAs(ctx, debugKey, conv.Request{Model: "gemini-3.8-flash", Messages: []conv.Message{user("hello")}})
+		if first.err != nil {
+			t.Fatalf("first = %+v", first.err)
+		}
+		mu.Lock()
+		gotRefreshed := maps.Clone(refreshed)
+		mu.Unlock()
+		if !maps.Equal(gotRefreshed, map[string]int{"acct1": 1}) {
+			t.Fatalf("refreshed = %v, want only acct1", gotRefreshed)
+		}
+		if acct0.Status().Procs != 0 || acct2.Status().Procs != 0 {
+			t.Fatalf("other accounts touched: acct0=%d acct2=%d", acct0.Status().Procs, acct2.Status().Procs)
+		}
+		if rec := h.records.all(t, 1)[0]; rec.Account != "acct1" {
+			t.Fatalf("first routed to %s, want acct1", rec.Account)
+		}
+
+		// ModelsFor(debugKey) exposes only acct1's models, even once acct0 reports claude.
+		acct0.SetModels(catalogs["acct0"])
+		var debugModels []string
+		for _, m := range h.gw.ModelsFor(debugKey) {
+			debugModels = append(debugModels, m.ID)
+		}
+		if !slices.Equal(debugModels, []string{"gemini-3.8-flash"}) {
+			t.Fatalf("ModelsFor(debugKey) = %v, want [gemini-3.8-flash]", debugModels)
+		}
+		if bad := h.completeAs(ctx, debugKey, conv.Request{Model: "claude-opus-5-5", Messages: []conv.Message{user("c")}}); bad.err == nil || bad.err.Kind != conv.ErrUnknownModel {
+			t.Fatalf("claude on acct1-only key = %+v, want ErrUnknownModel", bad)
+		}
+
+		// Park a tool call on acct0 with an unrestricted key, then send the
+		// anchored continuation with debugKey: acct0's parked turn must stay
+		// untouched while debugKey replays fresh on acct1.
+		tools := []conv.ToolSpec{readTool}
+		parked := h.complete(ctx, "other", conv.Request{Model: "gemini-3.8-flash", Tools: tools, Messages: []conv.Message{user(`@tool read {}`)}})
+		if parked.err != nil || parked.finish != conv.FinishToolCalls || parked.anchor == "" {
+			t.Fatalf("parked on acct0 = %+v", parked)
+		}
+		replayed := h.completeAs(ctx, debugKey, conv.Request{
+			Model: "gemini-3.8-flash",
+			Tools: tools,
+			Messages: []conv.Message{
+				user(`@tool read {}`),
+				{Role: conv.RoleAssistant, ToolCalls: parked.calls, Anchors: []string{parked.anchor}},
+				{Role: conv.RoleTool, ToolCallID: parked.calls[0].ID, Text: "tool-result"},
+			},
+		})
+		if replayed.err != nil {
+			t.Fatalf("anchored request on debugKey = %+v", replayed.err)
+		}
+		if rec := h.records.all(t, 4)[3]; rec.Account != "acct1" || rec.Mode != ModeReplay {
+			t.Fatalf("anchored request = %s %s, want acct1 replay", rec.Account, rec.Mode)
+		}
+		// other's parked turn on acct0 is still alive and can continue normally.
+		cont := h.complete(ctx, "other", conv.Request{
+			Model: "gemini-3.8-flash",
+			Tools: tools,
+			Messages: []conv.Message{
+				user(`@tool read {}`),
+				{Role: conv.RoleAssistant, ToolCalls: parked.calls, Anchors: []string{parked.anchor}},
+				{Role: conv.RoleTool, ToolCallID: parked.calls[0].ID, Text: "tool-result"},
+			},
+		})
+		if cont.err != nil {
+			t.Fatalf("other continue on acct0 = %+v", cont.err)
+		}
+		if rec := h.records.all(t, 5)[4]; rec.Account != "acct0" || rec.Mode != ModeContinue {
+			t.Fatalf("other continue = %s %s, want acct0 continue", rec.Account, rec.Mode)
+		}
+
+		// Restricting an existing key trims its idle sessions on disallowed
+		// accounts and ignores its earlier snapshots there.
+		flex := conv.Caller{KeyHash: "hash-flex", Name: "flex"}
+		r0 := h.completeAs(ctx, flex, conv.Request{Model: "gemini-3.8-flash", Messages: []conv.Message{user("flex-1")}})
+		if r0.err != nil || h.records.all(t, 6)[5].Account != "acct0" {
+			t.Fatalf("flex-1 = %+v, acct=%s; want acct0", r0.err, h.records.all(t, 6)[5].Account)
+		}
+		flex.Accounts = []string{"acct2"}
+		h.gw.TrimKeyIdle(flex.KeyHash, nil, flex.Accounts)
+		for _, s := range h.gw.Sessions() {
+			if s.KeyHash == flex.KeyHash && s.Account != "acct2" {
+				t.Fatalf("disallowed idle session survived TrimKeyIdle: %+v", s)
+			}
+		}
+		r1 := h.completeAs(ctx, flex, conv.Request{
+			Model:    "gemini-3.8-flash",
+			Messages: []conv.Message{user("flex-1"), {Role: conv.RoleAssistant, Text: r0.text, Anchors: []string{r0.anchor}}, user("flex-2")},
+		})
+		if r1.err != nil {
+			t.Fatalf("flex-2 = %+v", r1.err)
+		}
+		if rec := h.records.all(t, 7)[6]; rec.Account != "acct2" || rec.Mode != ModeReplay {
+			t.Fatalf("flex-2 = %s %s, want acct2 replay", rec.Account, rec.Mode)
+		}
+
+		// A key whose only allowed account was removed never falls back to other accounts.
+		removedKey := conv.Caller{KeyHash: "hash-removed", Name: "removed", Accounts: []string{"acct-gone"}}
+		gone := h.completeAs(ctx, removedKey, conv.Request{Model: "gemini-3.8-flash", Messages: []conv.Message{user("hi")}})
+		if gone.err == nil || gone.err.Kind != conv.ErrUnknownModel {
+			t.Fatalf("removed account key = %+v, want ErrUnknownModel", gone)
+		}
+	})
+
+	t.Run("failure_and_switch_stay_within_allowed_subset", func(t *testing.T) {
+		h := newHarness(t, 3, map[int][]string{
+			1: {"FAKE_AGY_QUOTA=1"}, // acct1 hits long 2h quota cooldown
+		})
+		h.p.Account("acct0").SetRouting(10, nil)
+		h.p.Account("acct1").SetRouting(5, nil)
+
+		// Single-account key on acct1: no other allowed account exists, so long
+		// quota returns non-retryable 403 without switch notice or touching acct0/acct2.
+		single := conv.Caller{KeyHash: "hash-single", Name: "single", Accounts: []string{"acct1"}}
+		q := h.completeAs(ctx, single, conv.Request{Model: "gemini-3.8-flash", Messages: []conv.Message{user("q")}})
+		if q.err == nil || q.err.Kind != conv.ErrQuota || q.err.HTTPStatus != http.StatusForbidden || strings.Contains(q.err.Message, "[agyrelay]") {
+			t.Fatalf("single-account long quota = %+v, want plain 403 quota error", q.err)
+		}
+
+		// Reset acct1 cooldown and test two-account subset [acct1, acct2]:
+		// acct1 fails with retryable 429 switch notice, and the retry switches to acct2 (never acct0).
+		h.p.Account("acct1").SetCooldown("gemini", time.Time{}, time.Now().Add(time.Second))
+		subset := conv.Caller{KeyHash: "hash-subset", Name: "subset", Accounts: []string{"acct1", "acct2"}}
+		req := conv.Request{Model: "gemini-3.8-flash", Messages: []conv.Message{user("sub")}}
+		first := h.completeAs(ctx, subset, req)
+		if first.err == nil || first.err.Kind != conv.ErrQuota || first.err.RetryAfterSeconds != switchRetryAfterSeconds {
+			t.Fatalf("subset first = %+v, want retryable switch notice", first.err)
+		}
+		second := h.completeAs(ctx, subset, req)
+		if second.err != nil {
+			t.Fatalf("subset retry = %+v", second.err)
+		}
+		recs := h.records.all(t, 3)
+		if recs[1].Account != "acct1" || recs[2].Account != "acct2" {
+			t.Fatalf("subset accounts = %s -> %s, want acct1 -> acct2", recs[1].Account, recs[2].Account)
+		}
+		if h.p.Account("acct0").Status().Procs != 0 {
+			t.Fatalf("acct0 was touched: %+v", h.p.Account("acct0").Status())
 		}
 	})
 }

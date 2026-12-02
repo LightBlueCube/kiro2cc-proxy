@@ -107,17 +107,17 @@ func (c *conversations) clear(keys []string) {
 // longest snapshot prefix) names comes first: it survives edits of the last
 // messages. The request's whole content is the fallback: a retry sends it
 // again unchanged, even when the failure dropped the snapshot.
-func (g *Gateway) conversationKeys(user, choice string, t *transcript) []string {
-	prefix := user + "\x00" + choice + "\x00"
+func (g *Gateway) conversationKeys(r *run) []string {
+	prefix := r.user + "\x00" + r.choice() + "\x00"
 	var keys []string
-	snap, ok := g.anchoredSnapshot(t)
+	snap, ok := g.anchoredSnapshot(r.t, r.allowsAccount)
 	if !ok {
-		snap, ok = g.snaps.lookup(user, t)
+		snap, ok = g.snaps.lookup(r.user, r.t, r.allowsAccount)
 	}
 	if ok {
 		keys = append(keys, prefix+"session\x00"+sessionRef(snap.Account, snap.SessionID))
 	}
-	return append(keys, prefix+"content\x00"+t.hashes[len(t.body)])
+	return append(keys, prefix+"content\x00"+r.t.hashes[len(r.t.body)])
 }
 
 // applyConversation plans r from its conversation's failures: a retry
@@ -127,7 +127,7 @@ func (g *Gateway) conversationKeys(user, choice string, t *transcript) []string 
 // its session and reasoning there.
 func (g *Gateway) applyConversation(r *run, keys []string) {
 	state, ok := g.conversations.get(keys)
-	if !ok {
+	if !ok || !r.allowsAccount(state.account) {
 		return
 	}
 	if state.switchDue() && g.hasOtherAccount(r, state.account) {

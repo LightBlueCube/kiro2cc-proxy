@@ -54,13 +54,13 @@ func parseAnchor(value string) (anchor, bool) {
 // or an earlier rewindable prefix of it (e.g. the settled input before an
 // unrewindable tool-call reply whose turn already moved past it).
 // Where in the transcript the client put the anchor does not matter.
-func (g *Gateway) anchoredSnapshot(t *transcript) (snapshot, bool) {
+func (g *Gateway) anchoredSnapshot(t *transcript, allowAccount func(string) bool) (snapshot, bool) {
 	best := snapshot{}
 	found := false
 	for _, m := range t.body {
 		for _, value := range m.Anchors {
 			a, ok := parseAnchor(value)
-			if !ok || a.Count >= len(t.body) || t.hashes[a.Count] != a.Hash || (found && a.Count <= best.Count) {
+			if !ok || !allowAccount(a.Account) || a.Count >= len(t.body) || t.hashes[a.Count] != a.Hash || (found && a.Count <= best.Count) {
 				continue
 			}
 			snap, ok := g.snaps.prefixInSession(a.Account, a.SessionID, t, a.Count)

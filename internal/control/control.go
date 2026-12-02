@@ -781,7 +781,7 @@ func (c *Control) SetAccountRouting(ctx context.Context, id string, priority int
 	if account == nil {
 		return store.ErrNotFound
 	}
-	models = cleanModels(models)
+	models = cleanStrings(models)
 	if err := c.cfg.Store.SetAccountRouting(ctx, id, priority, models); err != nil {
 		return err
 	}
@@ -962,10 +962,14 @@ func (c *Control) CreateKey(ctx context.Context, u store.KeyUpdate) (token, hash
 	if err := validateLimits(u); err != nil {
 		return "", "", err
 	}
+	accounts := cleanStrings(u.Accounts)
+	if err := c.validateKeyAccounts(accounts, nil); err != nil {
+		return "", "", err
+	}
 	token = keyPrefix + rand.Text()
 	hash = keyHash(token)
 	err = c.cfg.Store.AddKey(ctx, store.Key{
-		Hash: hash, Name: name, Note: u.Note, Models: cleanModels(u.Models), MaxWorkers: u.MaxWorkers, EvictWaiting: u.EvictWaiting, AutoRetry: u.AutoRetry, LimitTotal: u.LimitTotal, Limits: u.Limits, CreatedAt: time.Now(),
+		Hash: hash, Name: name, Note: u.Note, Models: cleanStrings(u.Models), Accounts: accounts, MaxWorkers: u.MaxWorkers, EvictWaiting: u.EvictWaiting, AutoRetry: u.AutoRetry, LimitTotal: u.LimitTotal, Limits: u.Limits, CreatedAt: time.Now(),
 	})
 	if errors.Is(err, store.ErrExists) {
 		return "", "", &InputError{fmt.Sprintf("key name %q is taken (a revoked key keeps its name until it is deleted)", name)}
@@ -984,7 +988,14 @@ func (c *Control) UpdateKey(ctx context.Context, hash string, u store.KeyUpdate)
 	if err := validateLimits(u); err != nil {
 		return "", err
 	}
-	u.Models = cleanModels(u.Models)
+	u.Models = cleanStrings(u.Models)
+	u.Accounts = cleanStrings(u.Accounts)
+	c.mu.Lock()
+	existing := c.allKeys[hash].Accounts
+	c.mu.Unlock()
+	if err := c.validateKeyAccounts(u.Accounts, existing); err != nil {
+		return "", err
+	}
 	oldName, err = c.cfg.Store.UpdateKey(ctx, hash, u)
 	if errors.Is(err, store.ErrExists) {
 		return "", &InputError{fmt.Sprintf("key name %q is taken (a revoked key keeps its name until it is deleted)", u.Name)}
@@ -995,7 +1006,7 @@ func (c *Control) UpdateKey(ctx context.Context, hash string, u store.KeyUpdate)
 	if err := c.reloadKeys(ctx); err != nil {
 		return "", err
 	}
-	c.cfg.Gateway.TrimKeyIdle(hash, u.MaxWorkers)
+	c.cfg.Gateway.TrimKeyIdle(hash, u.MaxWorkers, u.Accounts)
 	return oldName, nil
 }
 
@@ -1116,7 +1127,7 @@ func (c *Control) RevokeKey(ctx context.Context, hash string) error {
 		return err
 	}
 	zero := 0
-	c.cfg.Gateway.TrimKeyIdle(hash, &zero)
+	c.cfg.Gateway.TrimKeyIdle(hash, &zero, nil)
 	return nil
 }
 
@@ -1149,7 +1160,7 @@ func (c *Control) reloadKeys(ctx context.Context) error {
 	for _, k := range keys {
 		all[k.Hash] = k
 		if k.RevokedAt.IsZero() {
-			byHash[k.Hash] = conv.Caller{KeyHash: k.Hash, Name: k.Name, Models: k.Models, MaxWorkers: k.MaxWorkers, EvictWaiting: k.EvictWaiting, AutoRetry: k.AutoRetry, LimitTotal: k.LimitTotal, Limits: k.Limits}
+			byHash[k.Hash] = conv.Caller{KeyHash: k.Hash, Name: k.Name, Models: k.Models, Accounts: k.Accounts, MaxWorkers: k.MaxWorkers, EvictWaiting: k.EvictWaiting, AutoRetry: k.AutoRetry, LimitTotal: k.LimitTotal, Limits: k.Limits}
 		}
 	}
 	c.mu.Lock()
@@ -1169,11 +1180,20 @@ func validateKeyName(name string) error {
 	return nil
 }
 
-func cleanModels(models []string) []string {
+func (c *Control) validateKeyAccounts(accounts, existing []string) error {
+	for _, id := range accounts {
+		if c.cfg.Pool.Account(id) == nil && !slices.Contains(existing, id) {
+			return &InputError{fmt.Sprintf("unknown account %q", id)}
+		}
+	}
+	return nil
+}
+
+func cleanStrings(items []string) []string {
 	var out []string
-	for _, m := range models {
-		if m = strings.TrimSpace(m); m != "" && !slices.Contains(out, m) {
-			out = append(out, m)
+	for _, s := range items {
+		if s = strings.TrimSpace(s); s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
 		}
 	}
 	return out

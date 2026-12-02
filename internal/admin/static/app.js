@@ -283,19 +283,45 @@ function limitEditor(groups, k) {
   };
 }
 
+function keyAccountPicker(accounts, selected) {
+  const known = new Map(accounts.map(a => [a.id, a.name]));
+  const boxes = [];
+  const list = h("div", { class: "picker" });
+  const add = (id, label, checked, removed) => {
+    const existing = boxes.find(b => b.value === id);
+    if (existing) { existing.checked ||= checked; return; }
+    const box = h("input", { type: "checkbox", value: id, checked });
+    boxes.push(box);
+    list.append(h("label", { class: "check", title: removed ? t("keys.accounts.removed") : null },
+      box, removed ? h("span", { class: "mono muted" }, label) : label));
+  };
+  for (const a of accounts) add(a.id, a.name, selected.includes(a.id), false);
+  for (const id of selected) {
+    if (!known.has(id)) add(id, t("keys.accounts.removed_label", { id: shortHash(id) }), true, true);
+  }
+  return {
+    node: boxes.length ? list : h("p", { class: "sub" }, t("keys.accounts.none")),
+    read: () => boxes.filter(b => b.checked).map(b => b.value),
+  };
+}
+
 // advancedKeyEditor holds rare per-key options inside a collapsible fold.
-function advancedKeyEditor(k) {
+function advancedKeyEditor(accounts, k) {
+  const selectedAccounts = k.accounts || [];
+  const accountPicker = keyAccountPicker(accounts, selectedAccounts);
   const evictWaiting = h("input", { type: "checkbox", checked: Boolean(k.evict_waiting) });
   const autoRetry = h("input", { type: "checkbox", checked: Boolean(k.auto_retry) });
-  const node = h("details", { class: "fold key-advanced", open: Boolean(k.evict_waiting || k.auto_retry) },
+  const node = h("details", { class: "fold key-advanced", open: Boolean(selectedAccounts.length || k.evict_waiting || k.auto_retry) },
     h("summary", {}, t("keys.advanced")),
+    h("div", { class: "field" }, t("keys.accounts.label"), accountPicker.node,
+      h("p", { class: "sub" }, t("keys.accounts.hint"))),
     h("label", { class: "check" }, evictWaiting, t("keys.evict_waiting")),
     h("p", { class: "sub" }, t("keys.evict_waiting.hint")),
     h("label", { class: "check" }, autoRetry, t("keys.auto_retry")),
     h("p", { class: "sub" }, t("keys.auto_retry.hint")));
   return {
     node,
-    read: () => ({ evict_waiting: evictWaiting.checked, auto_retry: autoRetry.checked }),
+    read: () => ({ accounts: accountPicker.read(), evict_waiting: evictWaiting.checked, auto_retry: autoRetry.checked }),
   };
 }
 
@@ -321,6 +347,7 @@ function accessCell(k) {
   const workers = h("span", { class: "nowrap" },
     k.max_workers !== null ? t("keys.workers.max", { count: k.max_workers }) : t("keys.workers.unlimited"));
   const options = [];
+  if (k.account_names?.length) options.push(t("keys.accounts.summary", { accounts: k.account_names.join(", ") }));
   if (k.evict_waiting) options.push(t("keys.evict_waiting"));
   if (k.auto_retry) options.push(t("keys.auto_retry"));
   const advanced = options.length
@@ -458,6 +485,7 @@ views.keys = container => {
   const editor = h("div");
   const list = h("div");
   let groups = [];
+  let accounts = [];
   let offered = [];
   let newLimits = null;
   let newModels = null;
@@ -493,6 +521,7 @@ views.keys = container => {
   async function load() {
     const [data, catalog] = await Promise.all([api("GET", "keys"), api("GET", "models")]);
     groups = data.groups;
+    accounts = data.accounts || [];
     offered = catalog.map(m => m.id);
     if (!newLimits) {
       newLimits = limitEditor(groups, { max_workers: null, limit_total: null, limits: {} });
@@ -503,7 +532,7 @@ views.keys = container => {
       modelsBox.replaceChildren(newModels.node);
     }
     if (!newAdvanced) {
-      newAdvanced = advancedKeyEditor({ evict_waiting: false, auto_retry: false });
+      newAdvanced = advancedKeyEditor(accounts, { accounts: [], evict_waiting: false, auto_retry: false });
       advancedBox.replaceChildren(newAdvanced.node);
     }
     list.replaceChildren(table([
@@ -525,7 +554,7 @@ views.keys = container => {
     const noteInput = h("input", { value: k.note });
     const models = modelPicker(offered, k.models);
     const limits = limitEditor(groups, k);
-    const advanced = advancedKeyEditor(k);
+    const advanced = advancedKeyEditor(accounts, k);
     const save = event => {
       event.preventDefault();
       guarded(async () => {

@@ -44,16 +44,42 @@ var fallbackModels = []modelEntry{
 }
 
 // Models lists what the accounts offer.
-func (g *Gateway) Models() []conv.ModelInfo { return modelInfos(g.offered()) }
+func (g *Gateway) Models() []conv.ModelInfo { return modelInfos(g.offeredFor(nil)) }
 
-// offered merges the catalogs agy reported for accounts in rotation, a
-// model's tiers being those of any in-rotation account that allows the
-// model; an in-rotation account without a report falls back to the merged
+// ModelsFor lists the models caller may use across its allowed accounts.
+func (g *Gateway) ModelsFor(caller conv.Caller) []conv.ModelInfo {
+	var out []conv.ModelInfo
+	for _, m := range modelInfos(g.offeredFor(caller.Accounts)) {
+		if caller.Allows(m.ID) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// accountsFor returns the pool accounts allowed by allowed (all when empty).
+func (g *Gateway) accountsFor(allowed []string) []*pool.Account {
+	accounts := g.pool.Accounts()
+	if len(allowed) == 0 {
+		return accounts
+	}
+	var out []*pool.Account
+	for _, a := range accounts {
+		if slices.Contains(allowed, a.ID()) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// offeredFor merges the catalogs agy reported for allowed accounts in
+// rotation, a model's tiers being those of any in-rotation account that allows
+// the model; an in-rotation account without a report falls back to the merged
 // catalog plus fallbackModels, filtered by what it allows.
-func (g *Gateway) offered() []modelEntry {
+func (g *Gateway) offeredFor(allowedAccounts []string) []modelEntry {
 	var catalog, allowed []modelEntry
 	var unreported []*pool.Account
-	for _, account := range g.pool.Accounts() {
+	for _, account := range g.accountsFor(allowedAccounts) {
 		if !account.InRotation() {
 			continue
 		}
@@ -109,17 +135,17 @@ type refreshCall struct {
 	failedAt time.Time // zero while running
 }
 
-// refreshUnreported refreshes every account in rotation that has not
+// refreshUnreported refreshes every allowed account in rotation that has not
 // reported a catalog since the relay started, and waits for them, so the
 // catalog the request is checked and routed by is complete. Concurrent
 // requests share a refresh. An account still without a catalog is tried
 // with the merged one, as before.
-func (g *Gateway) refreshUnreported(ctx context.Context) {
+func (g *Gateway) refreshUnreported(ctx context.Context, allowedAccounts []string) {
 	if g.refresh == nil {
 		return
 	}
 	var waits []chan struct{}
-	for _, account := range g.pool.Accounts() {
+	for _, account := range g.accountsFor(allowedAccounts) {
 		if !account.InRotation() || account.Models() != nil {
 			continue
 		}
@@ -272,10 +298,10 @@ func slugOn(account *pool.Account, r *run) (slug, tier string, ok bool) {
 	return r.model.slugIn(entriesFromACP(models))
 }
 
-// hasOtherAccount reports whether an account other than the given one
+// hasOtherAccount reports whether an allowed account other than the given one
 // offers the model and is available for its quota group.
 func (g *Gateway) hasOtherAccount(r *run, id string) bool {
-	for _, account := range g.pool.Accounts() {
+	for _, account := range g.accountsFor(r.accounts) {
 		if account.ID() == id {
 			continue
 		}
@@ -286,10 +312,10 @@ func (g *Gateway) hasOtherAccount(r *run, id string) bool {
 	return false
 }
 
-// hasAvailableAccount reports whether any account in the pool offers the
-// model and is available for its quota group.
+// hasAvailableAccount reports whether any allowed account in the pool offers
+// the model and is available for its quota group.
 func (g *Gateway) hasAvailableAccount(r *run) bool {
-	for _, account := range g.pool.Accounts() {
+	for _, account := range g.accountsFor(r.accounts) {
 		if _, _, ok := slugOn(account, r); ok && account.Available(r.group) == nil {
 			return true
 		}
@@ -298,11 +324,11 @@ func (g *Gateway) hasAvailableAccount(r *run) bool {
 }
 
 // minShortCooldown returns the shortest remaining cooldown within
-// maxRetryableQuotaWait across accounts offering the model whose only
+// maxRetryableQuotaWait across allowed accounts offering the model whose only
 // blocker is that cooldown, or 0.
 func (g *Gateway) minShortCooldown(r *run) time.Duration {
 	var shortest time.Duration
-	for _, account := range g.pool.Accounts() {
+	for _, account := range g.accountsFor(r.accounts) {
 		if _, _, ok := slugOn(account, r); !ok {
 			continue
 		}

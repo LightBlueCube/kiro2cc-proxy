@@ -1931,3 +1931,95 @@ func TestUsageFiltersRespectSince(t *testing.T) {
 		t.Fatalf("90d filters = %+v", got90)
 	}
 }
+
+func TestKeyAllowedAccountsAdminAndUserAPI(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if err := SetPassword(ctx, e.st, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	c := e.client("203.0.113.1")
+	c.login(testPassword)
+
+	addAlpha := c.do("POST", "/admin/api/accounts", map[string]any{"name": "alpha", "env": []string{agytest.EnvRun + "=1"}}, nil)
+	addBeta := c.do("POST", "/admin/api/accounts", map[string]any{"name": "beta", "env": []string{agytest.EnvRun + "=1"}}, nil)
+	if addAlpha.status != http.StatusOK || addBeta.status != http.StatusOK {
+		t.Fatalf("add accounts = %d / %d", addAlpha.status, addBeta.status)
+	}
+	alphaID := addAlpha.body["id"].(string)
+	betaID := addBeta.body["id"].(string)
+
+	// Unknown account ID is rejected on create.
+	if bad := c.do("POST", "/admin/api/keys", map[string]any{"name": "bad", "accounts": []string{"no-such-id"}}, nil); bad.status != http.StatusBadRequest {
+		t.Fatalf("create with unknown account = %d %s, want 400", bad.status, bad.raw)
+	}
+
+	create := c.do("POST", "/admin/api/keys", map[string]any{
+		"name":     "scoped",
+		"accounts": []string{alphaID, " " + alphaID + " "},
+	}, nil)
+	if create.status != http.StatusOK {
+		t.Fatalf("create key = %d %s", create.status, create.raw)
+	}
+	token, _ := create.body["key"].(string)
+	caller, ok := e.ctl.Lookup(token)
+	if !ok || !slices.Equal(caller.Accounts, []string{alphaID}) {
+		t.Fatalf("lookup = %+v %v", caller, ok)
+	}
+
+	r := c.do("GET", "/admin/api/keys", nil, nil)
+	var list keysView
+	if r.status != http.StatusOK || json.Unmarshal([]byte(r.raw), &list) != nil || len(list.Keys) != 1 {
+		t.Fatalf("list keys = %d %s", r.status, r.raw)
+	}
+	wantAccounts := []keyAccountView{{ID: alphaID, Name: "alpha"}, {ID: betaID, Name: "beta"}}
+	if !reflect.DeepEqual(list.Accounts, wantAccounts) ||
+		!slices.Equal(list.Keys[0].Accounts, []string{alphaID}) ||
+		!slices.Equal(list.Keys[0].AccountNames, []string{"alpha"}) {
+		t.Fatalf("keys view = %+v", list)
+	}
+	hash := list.Keys[0].Hash
+
+	// /user/api/key exposes display names without leaking internal account UUIDs.
+	userRes := c.do("GET", "/user/api/key", nil, map[string]string{"Authorization": "Bearer " + token})
+	var uv userKeyView
+	if userRes.status != http.StatusOK || json.Unmarshal([]byte(userRes.raw), &uv) != nil ||
+		len(uv.Key.Accounts) != 0 || !slices.Equal(uv.Key.AccountNames, []string{"alpha"}) || strings.Contains(userRes.raw, alphaID) {
+		t.Fatalf("/user/api/key = %d %s", userRes.status, userRes.raw)
+	}
+
+	// Renaming the account updates account_names immediately.
+	if ren := c.do("PUT", "/admin/api/accounts/"+alphaID+"/name", map[string]any{"name": "alpha-2"}, nil); ren.status != http.StatusOK {
+		t.Fatalf("rename = %d %s", ren.status, ren.raw)
+	}
+	r = c.do("GET", "/admin/api/keys", nil, nil)
+	json.Unmarshal([]byte(r.raw), &list)
+	if !slices.Equal(list.Keys[0].AccountNames, []string{"alpha-2"}) {
+		t.Fatalf("after rename account_names = %v, want [alpha-2]", list.Keys[0].AccountNames)
+	}
+
+	// Removing the account keeps its UUID in key.Accounts (never widening to all
+	// accounts) and allows editing unrelated fields on the key while still
+	// rejecting brand-new unknown account IDs.
+	if del := c.do("DELETE", "/admin/api/accounts/"+alphaID, nil, nil); del.status != http.StatusOK {
+		t.Fatalf("remove account = %d %s", del.status, del.raw)
+	}
+	r = c.do("GET", "/admin/api/keys", nil, nil)
+	json.Unmarshal([]byte(r.raw), &list)
+	wantRemoved := alphaID[:8] + " (removed)"
+	if !slices.Equal(list.Keys[0].Accounts, []string{alphaID}) || !slices.Equal(list.Keys[0].AccountNames, []string{wantRemoved}) {
+		t.Fatalf("after remove key = %+v, want [%s] / [%s]", list.Keys[0], alphaID, wantRemoved)
+	}
+	if keep := c.do("PATCH", "/admin/api/keys/"+hash, map[string]any{"name": "scoped", "note": "updated", "accounts": []string{alphaID}}, nil); keep.status != http.StatusOK {
+		t.Fatalf("update keeping removed account = %d %s", keep.status, keep.raw)
+	}
+	if bad := c.do("PATCH", "/admin/api/keys/"+hash, map[string]any{"name": "scoped", "accounts": []string{alphaID, "bogus"}}, nil); bad.status != http.StatusBadRequest {
+		t.Fatalf("update adding bogus account = %d %s, want 400", bad.status, bad.raw)
+	}
+	if clear := c.do("PATCH", "/admin/api/keys/"+hash, map[string]any{"name": "scoped", "accounts": []string{}}, nil); clear.status != http.StatusOK {
+		t.Fatalf("clear accounts = %d %s", clear.status, clear.raw)
+	}
+	if caller, _ = e.ctl.Lookup(token); len(caller.Accounts) != 0 {
+		t.Fatalf("after clear accounts = %v, want empty", caller.Accounts)
+	}
+}

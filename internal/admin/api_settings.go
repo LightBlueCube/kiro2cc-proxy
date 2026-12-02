@@ -57,6 +57,8 @@ type keyView struct {
 	Name         string   `json:"name"`
 	Note         string   `json:"note"`
 	Models       []string `json:"models"`
+	Accounts     []string `json:"accounts"`
+	AccountNames []string `json:"account_names"`
 	MaxWorkers   *int     `json:"max_workers"`
 	EvictWaiting bool     `json:"evict_waiting"`
 	AutoRetry    bool     `json:"auto_retry"`
@@ -131,19 +133,47 @@ func keyTotalsByHash(totals []store.KeyTotal) map[string]keyTotalsView {
 	return out
 }
 
+type keyAccountView struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 type keysView struct {
 	Keys []keyView `json:"keys"`
 	// Groups lists the quota groups a limit can name.
 	Groups []string `json:"groups"`
+	// Accounts lists the configured accounts a key can be restricted to.
+	Accounts []keyAccountView `json:"accounts"`
 }
 
-func buildKeyView(k store.Key, spent map[string]float64, totals keyTotalsView, quota map[string]keyQuotaView) keyView {
+const shortRemovedAccountID = 8
+
+func (h *Handler) keyAccountName(id string) string {
+	if account := h.pool.Account(id); account != nil {
+		return account.Name()
+	}
+	short := id
+	if len(short) > shortRemovedAccountID {
+		short = short[:shortRemovedAccountID]
+	}
+	return short + " (removed)"
+}
+
+func (h *Handler) buildKeyView(k store.Key, spent map[string]float64, totals keyTotalsView, quota map[string]keyQuotaView) keyView {
+	accountNames := make([]string, 0, len(k.Accounts))
+	for _, id := range k.Accounts {
+		accountNames = append(accountNames, h.keyAccountName(id))
+	}
 	v := keyView{
-		Hash: k.Hash, Name: k.Name, Note: k.Note, Models: k.Models, MaxWorkers: k.MaxWorkers, EvictWaiting: k.EvictWaiting, AutoRetry: k.AutoRetry,
+		Hash: k.Hash, Name: k.Name, Note: k.Note, Models: k.Models, Accounts: k.Accounts, AccountNames: accountNames,
+		MaxWorkers: k.MaxWorkers, EvictWaiting: k.EvictWaiting, AutoRetry: k.AutoRetry,
 		LimitTotal: k.LimitTotal, Limits: k.Limits, Spent: spent, Quota: quota, Totals: totals, CreatedAt: k.CreatedAt,
 	}
 	if v.Models == nil {
 		v.Models = []string{}
+	}
+	if v.Accounts == nil {
+		v.Accounts = []string{}
 	}
 	if v.Limits == nil {
 		v.Limits = map[string]float64{}
@@ -187,9 +217,13 @@ func (h *Handler) listKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	byHash := keyTotalsByHash(totals)
 	quotaByHash := keyQuotasByHash(quotas)
-	out := keysView{Keys: []keyView{}, Groups: usage.Groups}
+	accounts := []keyAccountView{}
+	for _, a := range h.pool.Accounts() {
+		accounts = append(accounts, keyAccountView{ID: a.ID(), Name: a.Name()})
+	}
+	out := keysView{Keys: []keyView{}, Groups: usage.Groups, Accounts: accounts}
 	for _, k := range keys {
-		out.Keys = append(out.Keys, buildKeyView(k, spends[k.Hash], byHash[k.Hash], quotaByHash[k.Hash]))
+		out.Keys = append(out.Keys, h.buildKeyView(k, spends[k.Hash], byHash[k.Hash], quotaByHash[k.Hash]))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -200,7 +234,7 @@ type userKeyView struct {
 }
 
 // userKey serves the authenticated key's metadata on /user/api/key, omitting
-// the admin note.
+// the admin note and internal account IDs.
 func (h *Handler) userKey(w http.ResponseWriter, r *http.Request) {
 	k, _ := currentUserKey(r)
 	spent, err := h.control.KeySpend(r.Context(), k.Hash)
@@ -220,8 +254,9 @@ func (h *Handler) userKey(w http.ResponseWriter, r *http.Request) {
 	}
 	byHash := keyTotalsByHash(totals)
 	quotaByHash := keyQuotasByHash(quotas)
-	v := buildKeyView(k, spent, byHash[k.Hash], quotaByHash[k.Hash])
+	v := h.buildKeyView(k, spent, byHash[k.Hash], quotaByHash[k.Hash])
 	v.Note = ""
+	v.Accounts = []string{}
 	writeJSON(w, http.StatusOK, userKeyView{Key: v, Groups: usage.Groups})
 }
 
@@ -229,6 +264,7 @@ type keyRequest struct {
 	Name         string             `json:"name"`
 	Note         string             `json:"note"`
 	Models       []string           `json:"models"`
+	Accounts     []string           `json:"accounts"`
 	MaxWorkers   *int               `json:"max_workers"`
 	EvictWaiting bool               `json:"evict_waiting"`
 	AutoRetry    bool               `json:"auto_retry"`
@@ -238,7 +274,7 @@ type keyRequest struct {
 
 func (k keyRequest) update() store.KeyUpdate {
 	return store.KeyUpdate{
-		Name: k.Name, Note: k.Note, Models: k.Models, MaxWorkers: k.MaxWorkers, EvictWaiting: k.EvictWaiting, AutoRetry: k.AutoRetry, LimitTotal: k.LimitTotal, Limits: k.Limits,
+		Name: k.Name, Note: k.Note, Models: k.Models, Accounts: k.Accounts, MaxWorkers: k.MaxWorkers, EvictWaiting: k.EvictWaiting, AutoRetry: k.AutoRetry, LimitTotal: k.LimitTotal, Limits: k.Limits,
 	}
 }
 

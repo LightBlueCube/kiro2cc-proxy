@@ -145,6 +145,8 @@ type Caller struct {
 	Name string
 	// Models limits the key to these model ids; empty allows all.
 	Models []string
+	// Accounts limits the key to these account IDs; empty allows all.
+	Accounts []string
 	// MaxWorkers caps the key's concurrent workers (open sessions; excess
 	// idle ones are closed first); nil is unlimited.
 	MaxWorkers *int
@@ -165,6 +167,11 @@ type Caller struct {
 // Allows reports whether the caller may use the model id.
 func (c Caller) Allows(modelID string) bool {
 	return len(c.Models) == 0 || slices.Contains(c.Models, modelID)
+}
+
+// AllowsAccount reports whether the caller may route to the account ID.
+func (c Caller) AllowsAccount(accountID string) bool {
+	return len(c.Accounts) == 0 || slices.Contains(c.Accounts, accountID)
 }
 
 // LimitedIn reports whether a spend limit covers the quota group.
