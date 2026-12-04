@@ -360,18 +360,18 @@ function keyCell(k) {
 // enabled advanced options; hovering counts lists the underlying items.
 function accessCell(k) {
   const models = k.models.length
-    ? h("span", { class: "nowrap", title: k.models.join("\n") }, t("keys.models.count", { count: k.models.length }))
-    : h("span", { class: "muted nowrap" }, t("keys.models.all"));
-  const workers = h("span", { class: "nowrap" },
+    ? h("div", { class: "sub nowrap", title: k.models.join("\n") }, t("keys.models.count", { count: k.models.length }))
+    : h("div", { class: "sub nowrap" }, t("keys.models.all"));
+  const workers = h("div", { class: "sub nowrap" },
     k.max_workers !== null ? t("keys.workers.max", { count: k.max_workers }) : t("keys.workers.unlimited"));
   const options = [];
   if (k.account_names?.length) options.push(t("keys.accounts.summary", { accounts: k.account_names.join(", ") }));
   if (k.evict_waiting) options.push(t("keys.evict_waiting"));
   if (k.auto_retry) options.push(t("keys.auto_retry"));
   const advanced = options.length
-    ? h("span", { class: "muted nowrap", title: options.join("\n") }, t("keys.advanced.count", { count: options.length }))
+    ? h("div", { class: "sub nowrap", title: options.join("\n") }, t("keys.advanced.count", { count: options.length }))
     : null;
-  return stack(models, workers, advanced);
+  return h("div", {}, models, workers, advanced);
 }
 
 function spendBar(spent, limit) {
@@ -401,7 +401,7 @@ function usageGroups(k, groups) {
 // each group line has its own limit or none.
 function spendCell(k, lines) {
   const hasTotal = k.limit_total !== null;
-  if (!hasTotal && !lines.length) return h("span", { class: "muted nowrap" }, t("keys.usage.none"));
+  if (!hasTotal && !lines.length) return h("div", { class: "sub nowrap" }, t("keys.usage.none"));
 
   const spent = g => k.spent[g] || 0;
   const amount = (value, limit, cls) => h("span", { class: "mono amount " + cls },
@@ -426,7 +426,7 @@ function spendCell(k, lines) {
 function quotaCell(k, lines) {
   const used = g => k.quota[g]?.used || 0;
   const total = lines.reduce((sum, g) => sum + used(g), 0);
-  if (total === 0) return h("span", { class: "muted" }, t("keys.quota.none"));
+  if (total === 0) return h("div", { class: "sub nowrap" }, t("keys.quota.none"));
 
   const byAccount = {};
   for (const g of lines) {
@@ -444,12 +444,13 @@ function quotaCell(k, lines) {
 // totalsCell shows a key's successful calls over their tokens; hovering
 // lists them by model.
 function totalsCell(totals) {
-  if (!totals.requests) return h("span", { class: "muted nowrap" }, t("keys.totals.none"));
+  if (!totals.requests) return h("div", { class: "sub nowrap" }, t("keys.totals.none"));
   const byModel = totals.models
     .map(m => t("keys.totals.model", { model: m.model, count: m.requests, input: fmt.int(m.input), output: fmt.int(m.output) }))
     .join("\n");
-  return h("div", { class: "nowrap", title: byModel }, stack(t("keys.totals.calls", { count: totals.requests }),
-    t("keys.totals.tokens", { input: fmt.compact(totals.input), output: fmt.compact(totals.output) })));
+  return h("div", { class: "lines", title: byModel },
+    h("span", {}, t("keys.totals.calls", { count: totals.requests })),
+    h("span", { class: "muted" }, t("keys.totals.tokens", { input: fmt.compact(totals.input), output: fmt.compact(totals.output) })));
 }
 
 // keyColumns are the Keys table's columns up to the actions, shared by the
@@ -572,7 +573,7 @@ views.keys = container => {
   function editKey(k) {
     let current = k;
     const nameInput = h("input", { required: true, maxlength: 64, value: k.name, placeholder: t("keys.name.placeholder") });
-    const noteInput = h("input", { value: k.note });
+    const noteInput = h("input", { value: k.note, placeholder: t("common.optional") });
     const models = modelPicker(offered, k.models);
     const limits = limitEditor(groups, k);
     const advanced = advancedKeyEditor(accounts, k);
@@ -647,6 +648,7 @@ views.keys = container => {
           h("label", { class: "grow" }, t("common.note"), noteInput)),
         h("div", { class: "field" }, t("keys.models.label"), models.node),
         h("div", { class: "row" }, limits.nodes),
+        h("p", { class: "muted" }, t("keys.limit.hint")),
         advanced.node,
         h("div", { class: "row", style: "margin-top:8px" },
           h("button", { type: "submit", class: "primary" }, t("common.save")),
