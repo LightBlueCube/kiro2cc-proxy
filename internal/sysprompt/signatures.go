@@ -133,6 +133,7 @@ var DefaultSignatures = []Signature{
 		"You are an interactive ZCode agent",
 	}},
 	{Name: "DeepSeek Harness", Phrases: []string{
+		"deepseek",
 		"DeepSeek Harness",
 		"powered by DeepSeek Harness",
 	}},

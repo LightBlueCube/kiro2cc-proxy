@@ -108,7 +108,7 @@ type Settings struct {
 // DefaultSettings are the settings before the admin changes any.
 func DefaultSettings() Settings {
 	return Settings{TurnsPerAccount: 8, SnapshotTTL: "24h", SessionIdleClose: "5m", ParkTTL: "5m", LogLevel: "info", RetentionDays: 90, CaptureResponseMiB: 4,
-		RiskControl: true, FlaggedPromptRetentionDays: 30, EgressRules: slices.Clone(egress.DefaultRules),
+		RefuseHarnessPrompts: true, RiskControl: true, FlaggedPromptRetentionDays: 30, EgressRules: slices.Clone(egress.DefaultRules),
 		Prices:            slices.Clone(usage.DefaultPrices),
 		HarnessSignatures: slices.Clone(sysprompt.DefaultSignatures),
 		WarmupModels:      map[string]string{}}

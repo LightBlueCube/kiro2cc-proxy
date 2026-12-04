@@ -61,6 +61,8 @@ func TestDetectWords(t *testing.T) {
 		{"If you are asked to generate content that is harmful, hateful, racist, sexist, lewd, or violent, only respond with \"Sorry, I can\u2019t assist with that.\"", "VS Code"},
 		{"The active document is the source code the user is looking at right now.", "VS Code"},
 		{"You can only give one reply for each conversation turn.", "VS Code"},
+		{"You are powered by DeepSeek.", "DeepSeek Harness"},
+		{"Using @deepseek-ai/dsh for tasks.", "DeepSeek Harness"},
 	} {
 		matches := defaults.Detect(tc.system)
 		if len(matches) == 0 || matches[0].Harness != tc.want {

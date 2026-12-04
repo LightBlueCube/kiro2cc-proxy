@@ -62,8 +62,16 @@ func TestLoadSettingsHarnessSignatures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.HarnessSignatures) != len(sysprompt.DefaultSignatures) || s.RefuseHarnessPrompts {
-		t.Fatalf("refuse %v with %d signatures, want it off with the defaults", s.RefuseHarnessPrompts, len(s.HarnessSignatures))
+	if len(s.HarnessSignatures) != len(sysprompt.DefaultSignatures) || !s.RefuseHarnessPrompts {
+		t.Fatalf("refuse %v with %d signatures, want it on with the defaults", s.RefuseHarnessPrompts, len(s.HarnessSignatures))
+	}
+
+	// Stored false overrides the default.
+	if err := st.SetSetting(context.Background(), settingsKey, map[string]any{"refuse_harness_prompts": false}); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = LoadSettings(context.Background(), st); err != nil || s.RefuseHarnessPrompts {
+		t.Fatalf("stored refuse_harness_prompts = %v, %v, want false", s.RefuseHarnessPrompts, err)
 	}
 
 	// Stored signatures replace the defaults whole, including an empty list.
