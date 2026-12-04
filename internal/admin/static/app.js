@@ -103,7 +103,7 @@ const keyText = (name, hash) => isSystemKey(hash)
 // column aligns right; a fit column is as narrow as its content, leaving
 // spare width to the others.
 function table(columns, rows, rowClass) {
-  const cellClass = c => [c.num && "num", c.fit && "fit", c.actions && "actions-cell"].filter(Boolean).join(" ");
+  const cellClass = c => [c.num && "num", c.fit && "fit", c.actions && "actions-cell", c.cls].filter(Boolean).join(" ");
   return h("div", { class: "table-wrap" }, h("table", {},
     h("thead", {}, h("tr", {}, columns.map(c => h("th", { class: cellClass(c) }, term(c.title, c.hint))))),
     h("tbody", {}, rows.length === 0
@@ -325,8 +325,8 @@ function advancedKeyEditor(accounts, k) {
   };
 }
 
-// keyCell shows a key's name over its short hash, note, and dates; hovering
-// a date shows its time.
+// keyCell shows a key's name and short hash over its note, dates, and status;
+// hovering a hash or date shows the full value.
 function keyCell(k) {
   const created = t("keys.created", { date: fmt.date(k.created_at) });
   const revoked = k.revoked_at && t("keys.revoked", { date: fmt.date(k.revoked_at) });
@@ -336,7 +336,9 @@ function keyCell(k) {
   const hits = !k.revoked_at && !k.banned_at && k.risk_hits > 0
     ? t("keys.risk_hits", { count: k.risk_hits })
     : null;
-  const info = stack(k.name, hashText(k.hash), k.note,
+  const head = h("span", { class: "nowrap" }, k.name, " · ", hashText(k.hash));
+  const note = k.note ? h("span", { class: "key-note" }, k.note) : null;
+  const info = stack(head, note,
     h("span", { class: "nowrap", title: fmt.time(k.created_at) }, created));
   if (revoked) {
     info.className = "key-info";
@@ -399,7 +401,7 @@ function usageGroups(k, groups) {
 // each group line has its own limit or none.
 function spendCell(k, lines) {
   const hasTotal = k.limit_total !== null;
-  if (!hasTotal && !lines.length) return h("span", { class: "muted" }, t("keys.usage.none"));
+  if (!hasTotal && !lines.length) return h("span", { class: "muted nowrap" }, t("keys.usage.none"));
 
   const spent = g => k.spent[g] || 0;
   const amount = (value, limit, cls) => h("span", { class: "mono amount " + cls },
@@ -442,7 +444,7 @@ function quotaCell(k, lines) {
 // totalsCell shows a key's successful calls over their tokens; hovering
 // lists them by model.
 function totalsCell(totals) {
-  if (!totals.requests) return h("span", { class: "muted" }, t("keys.totals.none"));
+  if (!totals.requests) return h("span", { class: "muted nowrap" }, t("keys.totals.none"));
   const byModel = totals.models
     .map(m => t("keys.totals.model", { model: m.model, count: m.requests, input: fmt.int(m.input), output: fmt.int(m.output) }))
     .join("\n");
@@ -451,14 +453,15 @@ function totalsCell(totals) {
 }
 
 // keyColumns are the Keys table's columns up to the actions, shared by the
-// admin and user pages.
-function keyColumns(groups) {
+// admin and user pages. spendCol lets the admin table cap or fit the spend
+// column while /user/ lets it take all spare width.
+function keyColumns(groups, spendCol = {}) {
   return [
-    { title: t("keys.col.key"), cell: keyCell },
+    { title: t("keys.col.key"), fit: true, cell: keyCell },
     { title: t("keys.col.access"), fit: true, cell: accessCell },
-    { title: t("keys.col.usage"), cell: k => spendCell(k, usageGroups(k, groups)) },
+    { title: t("keys.col.usage"), ...spendCol, cell: k => spendCell(k, usageGroups(k, groups)) },
     { title: t("keys.col.quota"), hint: t("keys.col.quota.hint"), num: true, fit: true, cell: k => quotaCell(k, usageGroups(k, groups)) },
-    { title: t("keys.col.totals"), hint: t("keys.col.totals.hint"), cell: k => totalsCell(k.totals) },
+    { title: t("keys.col.totals"), hint: t("keys.col.totals.hint"), fit: true, cell: k => totalsCell(k.totals) },
   ];
 }
 
@@ -551,8 +554,9 @@ views.keys = container => {
       newAdvanced = advancedKeyEditor(accounts, { accounts: [], evict_waiting: false, auto_retry: false });
       advancedBox.replaceChildren(newAdvanced.node);
     }
+    const hasSpendBar = data.keys.some(k => k.limit_total !== null || groups.some(g => k.limits[g] !== undefined));
     list.replaceChildren(table([
-      ...keyColumns(groups),
+      ...keyColumns(groups, hasSpendBar ? { cls: "spend-col" } : { fit: true }),
       { title: "", actions: true, cell: k => k.revoked_at
           ? h("div", { class: "actions" },
             h("button", { onclick: e => restore(k, e.target) }, t("keys.restore")),
