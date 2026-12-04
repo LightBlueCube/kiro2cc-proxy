@@ -4,7 +4,9 @@ package conv
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
+	"time"
 )
 
 type Role string
@@ -162,6 +164,32 @@ type Caller struct {
 	// Limits caps the spend by quota group in USD; absent groups are
 	// unlimited. At most one of LimitTotal and Limits is set.
 	Limits map[string]float64
+	// BannedAt is when the key was suspended for repeated risk-control
+	// refusals (zero = not banned); BannedUntil is when a temporary ban
+	// ends (zero with BannedAt set = until manually re-enabled).
+	BannedAt    time.Time
+	BannedUntil time.Time
+}
+
+// BanError returns a 403 risk-control error when the caller's key is currently
+// suspended at now, or nil when active.
+func (c Caller) BanError(now time.Time) *Error {
+	if c.BannedAt.IsZero() {
+		return nil
+	}
+	if !c.BannedUntil.IsZero() {
+		if !now.Before(c.BannedUntil) {
+			return nil
+		}
+		return &Error{
+			Kind:    ErrRiskControl,
+			Message: fmt.Sprintf("request rejected: this API key is suspended until %s due to repeated risk control refusals", c.BannedUntil.UTC().Format(time.RFC3339)),
+		}
+	}
+	return &Error{
+		Kind:    ErrRiskControl,
+		Message: "request rejected: this API key is suspended due to repeated risk control refusals; ask the admin to re-enable it",
+	}
 }
 
 // Allows reports whether the caller may use the model id.

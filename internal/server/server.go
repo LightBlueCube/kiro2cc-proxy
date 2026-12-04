@@ -88,5 +88,9 @@ func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (conv.Call
 		openai.WriteError(w, &conv.Error{Kind: conv.ErrUnauthorized, Message: "invalid API key"})
 		return conv.Caller{}, false
 	}
+	if err := caller.BanError(time.Now()); err != nil {
+		openai.WriteError(w, err)
+		return conv.Caller{}, false
+	}
 	return caller, true
 }

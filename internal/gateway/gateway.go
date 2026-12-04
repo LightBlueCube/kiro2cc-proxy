@@ -117,6 +117,9 @@ type Gateway struct {
 	// harnessPrompts recognizes harnesses' default system prompts; nil while
 	// their refusal is off.
 	harnessPrompts atomic.Pointer[sysprompt.Detector]
+	// onRiskControl notifies control when an API key's request fails with
+	// ErrRiskControl.
+	onRiskControl atomic.Pointer[func(keyHash, keyName string)]
 
 	// mu guards sessions and every session's and activeTurn's mutable state.
 	mu        sync.Mutex
@@ -266,6 +269,16 @@ func (g *Gateway) SetHarnessPrompts(signatures []sysprompt.Signature, refuse boo
 	g.harnessPrompts.Store(sysprompt.NewDetector(signatures))
 }
 
+// SetOnRiskControl registers a callback invoked whenever an active API key's
+// request fails with ErrRiskControl.
+func (g *Gateway) SetOnRiskControl(fn func(keyHash, keyName string)) {
+	if fn == nil {
+		g.onRiskControl.Store(nil)
+		return
+	}
+	g.onRiskControl.Store(&fn)
+}
+
 // SetMaxWorkers changes the global worker cap (0 = unlimited) and closes
 // idle sessions above the new global or per-account caps.
 func (g *Gateway) SetMaxWorkers(n int) {
@@ -341,8 +354,15 @@ func (g *Gateway) Complete(ctx context.Context, caller conv.Caller, req conv.Req
 	go func() {
 		defer close(out)
 		w := &response{ctx: ctx, out: out}
-		rec := Record{At: time.Now(), KeyHash: caller.KeyHash, KeyName: caller.Name, API: req.API, Stream: req.Stream, Model: req.Model, CallToken: rand.Text()}
+		now := g.now()
+		rec := Record{At: now, KeyHash: caller.KeyHash, KeyName: caller.Name, API: req.API, Stream: req.Stream, Model: req.Model, CallToken: rand.Text()}
+		wasBanned := caller.BanError(now) != nil
 		err := g.completeWithRetry(ctx, caller, req, w, &rec)
+		if !wasBanned && err != nil && err.Kind == conv.ErrRiskControl {
+			if fn := g.onRiskControl.Load(); fn != nil {
+				(*fn)(caller.KeyHash, caller.Name)
+			}
+		}
 		if err != nil {
 			w.fail(err)
 		}
@@ -422,6 +442,9 @@ func (g *Gateway) report(rec Record, w *response, err *conv.Error) {
 }
 
 func (g *Gateway) serve(ctx context.Context, caller conv.Caller, req conv.Request, w *response, rec *Record) *conv.Error {
+	if err := caller.BanError(g.now()); err != nil {
+		return err
+	}
 	t := newTranscript(req.Messages)
 	rec.Anchor = inspectAnchor(t)
 	if err := validate(req, t); err != nil {

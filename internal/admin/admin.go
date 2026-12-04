@@ -128,6 +128,7 @@ func New(cfg Config) *Handler {
 	h.mux.HandleFunc("POST /admin/api/keys/{hash}/reset-usage", h.authed(h.resetKeyUsage))
 	h.mux.HandleFunc("POST /admin/api/keys/{hash}/revoke", h.authed(h.revokeKey))
 	h.mux.HandleFunc("POST /admin/api/keys/{hash}/restore", h.authed(h.restoreKey))
+	h.mux.HandleFunc("POST /admin/api/keys/{hash}/enable", h.authed(h.enableKey))
 	h.mux.HandleFunc("DELETE /admin/api/keys/{hash}", h.authed(h.deleteKey))
 	h.mux.HandleFunc("GET /admin/api/flagged-prompts", h.authed(h.listFlaggedPrompts))
 	h.mux.HandleFunc("GET /admin/api/flagged-prompts/{fingerprint}", h.authed(h.getFlaggedPrompt))

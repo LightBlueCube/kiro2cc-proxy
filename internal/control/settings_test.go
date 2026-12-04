@@ -135,20 +135,34 @@ func TestLoadSettingsInitializesMissingKeysInDB(t *testing.T) {
 	if !s.AllowDirect || s.SessionIdleClose != DefaultSettings().SessionIdleClose || s.ParkTTL != "5m" || s.ParkTTLDuration() != 5*time.Minute || s.TurnsPerAccount != DefaultSettings().TurnsPerAccount {
 		t.Fatalf("loaded settings = %+v", s)
 	}
-	// Risk control is on, keeping prompts for 30 days, unless stored otherwise.
-	if !s.RiskControl || s.FlaggedPromptRetentionDays != 30 {
-		t.Fatalf("risk control = %v with %d days, want on with 30", s.RiskControl, s.FlaggedPromptRetentionDays)
+	// Risk control is on, keeping prompts for 30 days and suspending keys for 24h after 2 hits, unless stored otherwise.
+	if !s.RiskControl || s.FlaggedPromptRetentionDays != 30 || s.RiskBanThreshold != 2 || s.RiskBanDuration != "24h" {
+		t.Fatalf("risk control = %+v, want defaults (on, 30d, 2 hits, 24h)", s)
 	}
-	if err := st.SetSetting(ctx, settingsKey, map[string]any{"risk_control": false, "flagged_prompt_retention_days": 7}); err != nil {
+	// Stored 0 threshold and empty duration (suspend until manually enabled) are preserved, not overwritten by defaults.
+	if err := st.SetSetting(ctx, settingsKey, map[string]any{"risk_control": false, "flagged_prompt_retention_days": 7, "risk_ban_threshold": 0, "risk_ban_duration": ""}); err != nil {
 		t.Fatal(err)
 	}
-	if s, err = LoadSettings(ctx, st); err != nil || s.RiskControl || s.FlaggedPromptRetentionDays != 7 {
-		t.Fatalf("stored risk control = %+v, %v, want off with 7 days", s, err)
+	if s, err = LoadSettings(ctx, st); err != nil || s.RiskControl || s.FlaggedPromptRetentionDays != 7 || s.RiskBanThreshold != 0 || s.RiskBanDuration != "" {
+		t.Fatalf("stored risk control = %+v, %v, want off with 7 days, threshold 0, empty duration", s, err)
 	}
 	bad := DefaultSettings()
 	bad.FlaggedPromptRetentionDays = 0
 	if err := bad.validate(); err == nil {
 		t.Fatal("zero days of flagged prompt retention passed")
+	}
+	for _, fn := range []func(*Settings){
+		func(s *Settings) { s.RiskBanThreshold = -1 },
+		func(s *Settings) { s.RiskBanThreshold = 1001 },
+		func(s *Settings) { s.RiskBanDuration = "30s" },
+		func(s *Settings) { s.RiskBanDuration = "nope" },
+		func(s *Settings) { s.RiskBanDuration = " " },
+	} {
+		bad := DefaultSettings()
+		fn(&bad)
+		if err := bad.validate(); err == nil {
+			t.Fatalf("invalid risk ban settings passed: %+v", bad)
+		}
 	}
 	for _, badPark := range []string{"", "30s", "25h", "nope"} {
 		bad := DefaultSettings()
@@ -161,7 +175,7 @@ func TestLoadSettingsInitializesMissingKeysInDB(t *testing.T) {
 	if _, err := st.Setting(ctx, settingsKey, &stored); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"turns_per_account", "max_workers", "snapshot_ttl", "session_idle_close", "park_ttl", "log_level", "retention_days", "prices", "refuse_harness_prompts", "harness_signatures", "fallback_proxy", "allow_direct", "egress_rules", "risk_control", "flagged_prompt_retention_days", "warmup_full_pools", "warmup_models"} {
+	for _, key := range []string{"turns_per_account", "max_workers", "snapshot_ttl", "session_idle_close", "park_ttl", "log_level", "retention_days", "prices", "refuse_harness_prompts", "harness_signatures", "fallback_proxy", "allow_direct", "egress_rules", "risk_control", "flagged_prompt_retention_days", "risk_ban_threshold", "risk_ban_duration", "warmup_full_pools", "warmup_models"} {
 		if _, ok := stored[key]; !ok {
 			t.Errorf("persisted settings still missing key %q: %+v", key, stored)
 		}

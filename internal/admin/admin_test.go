@@ -52,6 +52,7 @@ type env struct {
 	url    string
 	st     *store.Store
 	ctl    *control.Control
+	gw     *gateway.Gateway
 	p      *pool.Pool
 	egress *egress.Server
 	// flags is the risk-control flags the gateway and control share.
@@ -120,7 +121,7 @@ func newEnv(t *testing.T) *env {
 		b.Close()
 		st.Close()
 	})
-	return &env{t: t, url: srv.URL, st: st, ctl: ctl, p: p, egress: outbound, flags: flags, accounts: filepath.Join(dir, "accounts")}
+	return &env{t: t, url: srv.URL, st: st, ctl: ctl, gw: gw, p: p, egress: outbound, flags: flags, accounts: filepath.Join(dir, "accounts")}
 }
 
 type client struct {

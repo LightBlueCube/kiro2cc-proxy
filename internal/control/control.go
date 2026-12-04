@@ -95,6 +95,13 @@ type Settings struct {
 	// FlaggedPromptRetentionDays is how long a flagged prompt that is not
 	// pinned stays on record after its last refusal or release.
 	FlaggedPromptRetentionDays int `json:"flagged_prompt_retention_days"`
+	// RiskBanThreshold suspends an API key after this many risk-control
+	// refusals (0 = off).
+	RiskBanThreshold int `json:"risk_ban_threshold"`
+	// RiskBanDuration is a Go duration ("24h") for how long a risk-control
+	// suspension lasts, or "" to keep the key suspended until an admin
+	// re-enables it.
+	RiskBanDuration string `json:"risk_ban_duration"`
 	// WarmupFullPools sends a minimal request when an in-rotation account's
 	// weekly quota pool is full (100% and countdown not yet started) to start
 	// its 7-day reset timer, ignoring per-account allowed_models routing.
@@ -108,7 +115,9 @@ type Settings struct {
 // DefaultSettings are the settings before the admin changes any.
 func DefaultSettings() Settings {
 	return Settings{TurnsPerAccount: 8, SnapshotTTL: "24h", SessionIdleClose: "5m", ParkTTL: "5m", LogLevel: "info", RetentionDays: 90, CaptureResponseMiB: 4,
-		RefuseHarnessPrompts: true, RiskControl: true, FlaggedPromptRetentionDays: 30, EgressRules: slices.Clone(egress.DefaultRules),
+		RefuseHarnessPrompts: true, RiskControl: true, FlaggedPromptRetentionDays: 30,
+		RiskBanThreshold: 2, RiskBanDuration: "24h",
+		EgressRules:       slices.Clone(egress.DefaultRules),
 		Prices:            slices.Clone(usage.DefaultPrices),
 		HarnessSignatures: slices.Clone(sysprompt.DefaultSignatures),
 		WarmupModels:      map[string]string{}}
@@ -127,15 +136,15 @@ func (s Settings) validate() error {
 	}
 	ttl, err := time.ParseDuration(s.SnapshotTTL)
 	if err != nil || ttl < time.Minute {
-		return errors.New("snapshot_ttl must be a duration of at least 1m, e.g. 24h")
+		return errors.New("snapshot_ttl must be a duration of at least 1m")
 	}
 	idle, err := time.ParseDuration(s.SessionIdleClose)
 	if err != nil || idle < time.Minute {
-		return errors.New("session_idle_close must be a duration of at least 1m, e.g. 5m")
+		return errors.New("session_idle_close must be a duration of at least 1m")
 	}
 	park, err := time.ParseDuration(s.ParkTTL)
 	if err != nil || park < time.Minute || park > maxParkTTL {
-		return errors.New("park_ttl must be a duration between 1m and 24h, e.g. 5m")
+		return errors.New("park_ttl must be a duration between 1m and 24h")
 	}
 	if _, ok := logLevels[s.LogLevel]; !ok {
 		return errors.New("log_level must be debug, info, warn, or error")
@@ -145,6 +154,15 @@ func (s Settings) validate() error {
 	}
 	if s.FlaggedPromptRetentionDays < 1 || s.FlaggedPromptRetentionDays > 3650 {
 		return errors.New("flagged_prompt_retention_days must be between 1 and 3650")
+	}
+	if s.RiskBanThreshold < 0 || s.RiskBanThreshold > 1000 {
+		return errors.New("risk_ban_threshold must be between 0 and 1000")
+	}
+	if s.RiskBanDuration != "" {
+		banDur, err := time.ParseDuration(s.RiskBanDuration)
+		if err != nil || banDur < time.Minute {
+			return errors.New("risk_ban_duration must be empty or a duration of at least 1m")
+		}
 	}
 	if s.CaptureResponseMiB < 1 || s.CaptureResponseMiB > maxCaptureResponseMiB {
 		return fmt.Errorf("capture_response_mib must be between 1 and %d", maxCaptureResponseMiB)
@@ -362,6 +380,7 @@ func New(ctx context.Context, cfg Config) (*Control, error) {
 		if err := cfg.Gateway.MigrateAccountIDs(nameToID); err != nil {
 			return nil, err
 		}
+		cfg.Gateway.SetOnRiskControl(c.onKeyRiskControl)
 	}
 	if err := c.reloadKeys(ctx); err != nil {
 		return nil, err
@@ -418,6 +437,7 @@ func (c *Control) UpdateSettings(ctx context.Context, s Settings) error {
 		return err
 	}
 	s.FallbackProxy = clean
+	s.RiskBanDuration = strings.TrimSpace(s.RiskBanDuration)
 	if s.EgressRules == nil {
 		s.EgressRules = c.Settings().EgressRules
 	}
@@ -1138,6 +1158,48 @@ func (c *Control) RestoreKey(ctx context.Context, hash string) error {
 	return c.reloadKeys(ctx)
 }
 
+func (c *Control) EnableKey(ctx context.Context, hash string) error {
+	if err := c.cfg.Store.EnableKey(ctx, hash, time.Now()); err != nil {
+		return err
+	}
+	return c.reloadKeys(ctx)
+}
+
+const riskBanSaveTimeout = 5 * time.Second
+
+func (c *Control) onKeyRiskControl(keyHash, keyName string) {
+	s := c.Settings()
+	if !s.RiskControl || s.RiskBanThreshold <= 0 || keyHash == "" {
+		return
+	}
+	var dur time.Duration
+	if s.RiskBanDuration != "" {
+		dur, _ = time.ParseDuration(s.RiskBanDuration)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), riskBanSaveTimeout)
+	defer cancel()
+	banned, until, err := c.cfg.Store.RecordKeyRiskHit(ctx, keyHash, s.RiskBanThreshold, time.Now(), dur)
+	if err != nil {
+		c.log.Error("key risk-control hit not saved", "key", keyName, "err", err)
+		return
+	}
+	if err := c.reloadKeys(ctx); err != nil {
+		c.log.Error("reload keys after risk-control hit", "key", keyName, "err", err)
+	}
+	if !banned {
+		return
+	}
+	if until.IsZero() {
+		c.log.Warn("API key suspended by risk control until re-enabled", "key", keyName, "hash", keyHash)
+	} else {
+		c.log.Warn("API key suspended by risk control", "key", keyName, "hash", keyHash, "until", until)
+	}
+	if c.cfg.Gateway != nil {
+		zero := 0
+		c.cfg.Gateway.TrimKeyIdle(keyHash, &zero, nil)
+	}
+}
+
 // DeleteKey deletes a revoked key and its quota use, and returns its name.
 func (c *Control) DeleteKey(ctx context.Context, hash string) (string, error) {
 	name, err := c.cfg.Store.DeleteKey(ctx, hash)
@@ -1160,7 +1222,7 @@ func (c *Control) reloadKeys(ctx context.Context) error {
 	for _, k := range keys {
 		all[k.Hash] = k
 		if k.RevokedAt.IsZero() {
-			byHash[k.Hash] = conv.Caller{KeyHash: k.Hash, Name: k.Name, Models: k.Models, Accounts: k.Accounts, MaxWorkers: k.MaxWorkers, EvictWaiting: k.EvictWaiting, AutoRetry: k.AutoRetry, LimitTotal: k.LimitTotal, Limits: k.Limits}
+			byHash[k.Hash] = conv.Caller{KeyHash: k.Hash, Name: k.Name, Models: k.Models, Accounts: k.Accounts, MaxWorkers: k.MaxWorkers, EvictWaiting: k.EvictWaiting, AutoRetry: k.AutoRetry, LimitTotal: k.LimitTotal, Limits: k.Limits, BannedAt: k.BannedAt, BannedUntil: k.BannedUntil}
 		}
 	}
 	c.mu.Lock()

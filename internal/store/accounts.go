@@ -145,22 +145,35 @@ type Key struct {
 	LimitTotal *float64
 	// Limits caps the spend per quota group in USD; absent groups are
 	// unlimited. At most one of LimitTotal and Limits is set.
-	Limits    map[string]float64
-	CreatedAt time.Time
+	Limits map[string]float64
+	// RiskHits counts risk-control refusals toward the next automatic ban.
+	RiskHits int
+	// BannedAt is when the key was suspended for repeated risk-control
+	// refusals (zero = not banned); BannedUntil is when a temporary ban
+	// ends (zero with BannedAt set = until manually re-enabled).
+	BannedAt    time.Time
+	BannedUntil time.Time
+	CreatedAt   time.Time
 	// RevokedAt is zero while the key is valid.
 	RevokedAt time.Time
 }
 
-const keyColumns = `hash, name, note, models, accounts, max_workers, evict_waiting, auto_retry, limit_total, limits, created_at, revoked_at`
+// Banned reports whether the key is currently suspended at now.
+func (k Key) Banned(now time.Time) bool {
+	return !k.BannedAt.IsZero() && (k.BannedUntil.IsZero() || now.Before(k.BannedUntil))
+}
+
+const keyColumns = `hash, name, note, models, accounts, max_workers, evict_waiting, auto_retry, limit_total, limits, risk_hits, banned_at, banned_until, created_at, revoked_at`
 
 func scanKey(scan func(dest ...any) error) (Key, error) {
 	var k Key
 	var models, accounts, limits string
 	var maxWorkers sql.NullInt64
 	var total sql.NullFloat64
+	var bannedAt, bannedUntil sql.NullInt64
 	var created int64
 	var revoked sql.NullInt64
-	if err := scan(&k.Hash, &k.Name, &k.Note, &models, &accounts, &maxWorkers, &k.EvictWaiting, &k.AutoRetry, &total, &limits, &created, &revoked); err != nil {
+	if err := scan(&k.Hash, &k.Name, &k.Note, &models, &accounts, &maxWorkers, &k.EvictWaiting, &k.AutoRetry, &total, &limits, &k.RiskHits, &bannedAt, &bannedUntil, &created, &revoked); err != nil {
 		return Key{}, err
 	}
 	if maxWorkers.Valid {
@@ -178,6 +191,12 @@ func scanKey(scan func(dest ...any) error) (Key, error) {
 	}
 	if err := json.Unmarshal([]byte(limits), &k.Limits); err != nil {
 		return Key{}, err
+	}
+	if bannedAt.Valid {
+		k.BannedAt = time.Unix(bannedAt.Int64, 0)
+	}
+	if bannedUntil.Valid {
+		k.BannedUntil = time.Unix(bannedUntil.Int64, 0)
 	}
 	k.CreatedAt = time.Unix(created, 0)
 	if revoked.Valid {
@@ -383,12 +402,67 @@ func clearGroupKeyStats(ctx context.Context, tx *sql.Tx, hash, group string, mat
 }
 
 func (s *Store) RevokeKey(ctx context.Context, hash string, at time.Time) error {
-	return affected(s.db.ExecContext(ctx, `UPDATE api_keys SET revoked_at = ? WHERE hash = ? AND revoked_at IS NULL`, at.Unix(), hash))
+	return affected(s.db.ExecContext(ctx, `UPDATE api_keys SET revoked_at = ?, risk_hits = 0, banned_at = NULL, banned_until = NULL WHERE hash = ? AND revoked_at IS NULL`, at.Unix(), hash))
 }
 
 // RestoreKey makes a revoked key valid again.
 func (s *Store) RestoreKey(ctx context.Context, hash string) error {
 	return affected(s.db.ExecContext(ctx, `UPDATE api_keys SET revoked_at = NULL WHERE hash = ? AND revoked_at IS NOT NULL`, hash))
+}
+
+// RecordKeyRiskHit counts one risk-control refusal on hash. Once the count
+// reaches threshold, the key is banned starting at now (until now+duration when
+// duration > 0, or until manually re-enabled when duration <= 0) and risk_hits
+// resets to 0. Unknown, revoked, or already-banned keys are ignored.
+func (s *Store) RecordKeyRiskHit(ctx context.Context, hash string, threshold int, now time.Time, duration time.Duration) (banned bool, until time.Time, err error) {
+	if threshold < 1 || hash == "" {
+		return false, time.Time{}, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	defer tx.Rollback()
+
+	var riskHits int
+	var bannedAt, bannedUntil, revoked sql.NullInt64
+	err = tx.QueryRowContext(ctx, `SELECT risk_hits, banned_at, banned_until, revoked_at FROM api_keys WHERE hash = ?`, hash).Scan(&riskHits, &bannedAt, &bannedUntil, &revoked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, time.Time{}, nil
+	}
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	nowUnix := now.Unix()
+	isBanned := bannedAt.Valid && (!bannedUntil.Valid || nowUnix < bannedUntil.Int64)
+	if revoked.Valid || isBanned {
+		return false, time.Time{}, nil
+	}
+
+	hits := riskHits + 1
+	if hits >= threshold {
+		var untilArg any
+		if duration > 0 {
+			until = time.Unix(now.Add(duration).Unix(), 0)
+			untilArg = until.Unix()
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE api_keys SET risk_hits = 0, banned_at = ?, banned_until = ? WHERE hash = ?`, nowUnix, untilArg, hash); err != nil {
+			return false, time.Time{}, err
+		}
+		return true, until, tx.Commit()
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE api_keys SET risk_hits = ?, banned_at = NULL, banned_until = NULL WHERE hash = ?`, hits, hash); err != nil {
+		return false, time.Time{}, err
+	}
+	return false, time.Time{}, tx.Commit()
+}
+
+// EnableKey lifts an active risk-control ban on hash and clears its risk hits.
+func (s *Store) EnableKey(ctx context.Context, hash string, now time.Time) error {
+	return affected(s.db.ExecContext(ctx,
+		`UPDATE api_keys SET banned_at = NULL, banned_until = NULL, risk_hits = 0 WHERE hash = ? AND revoked_at IS NULL AND banned_at IS NOT NULL AND (banned_until IS NULL OR banned_until > ?)`,
+		hash, now.Unix()))
 }
 
 // ErrKeyActive means the key must be revoked first.

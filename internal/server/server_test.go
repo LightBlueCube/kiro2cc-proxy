@@ -270,3 +270,69 @@ func TestKeySpendLimitIsNonRetryable403(t *testing.T) {
 		}
 	}
 }
+
+func TestRiskBannedKeyReturns403WithoutLockingOutIP(t *testing.T) {
+	dir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	b, err := bridge.Start(logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := pool.New(pool.Config{
+		Bin:             os.Args[0],
+		Accounts:        []pool.AccountConfig{{Name: "main", Home: filepath.Join(dir, "home"), Env: []string{agytest.EnvRun + "=1"}}},
+		TurnsPerAccount: 4,
+		Log:             logger,
+	})
+	if err != nil {
+		b.Close()
+		t.Fatal(err)
+	}
+	gw, err := gateway.New(gateway.Config{Pool: p, Bridge: b, DataDir: dir, SnapshotTTL: time.Hour, IdleClose: time.Hour, Log: logger})
+	if err != nil {
+		p.Close()
+		b.Close()
+		t.Fatal(err)
+	}
+	now := time.Now()
+	until := now.Add(2 * time.Hour).UTC().Truncate(time.Second)
+	keys := staticKeys{
+		"sk-temp":    {Name: "temp", KeyHash: "h-temp", BannedAt: now, BannedUntil: until},
+		"sk-manual":  {Name: "manual", KeyHash: "h-manual", BannedAt: now},
+		"sk-expired": {Name: "expired", KeyHash: "h-expired", BannedAt: now.Add(-2 * time.Hour), BannedUntil: now.Add(-time.Minute)},
+	}
+	srv := httptest.NewServer(New(Config{Keys: keys, OpenAI: openai.NewHandler(gw)}))
+	t.Cleanup(func() {
+		srv.Close()
+		gw.Close()
+		p.Close()
+		b.Close()
+	})
+
+	r := &relay{t: t, url: srv.URL}
+	// More than apiKeyLimits.PerClient (20) calls on a banned key must not trigger IP lockout.
+	for i := 0; i < 25; i++ {
+		status, raw := r.post("/v1/responses", "sk-temp", map[string]any{"model": "gemini-3.8-flash", "input": "hi"})
+		if status != http.StatusForbidden || !strings.Contains(string(raw), `"code":"risk_control"`) || !strings.Contains(string(raw), until.Format(time.RFC3339)) {
+			t.Fatalf("iter %d temp ban: status=%d body=%s", i, status, raw)
+		}
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer sk-manual")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "re-enable") {
+		t.Fatalf("manual ban /v1/models: status=%d body=%s", resp.StatusCode, body)
+	}
+
+	// Same IP with an expired temporary ban still succeeds immediately.
+	status, raw := r.post("/v1/responses", "sk-expired", map[string]any{"model": "gemini-3.8-flash", "input": "hi"})
+	if status != http.StatusOK || !strings.Contains(string(raw), "reply to: hi") {
+		t.Fatalf("expired ban: status=%d body=%s", status, raw)
+	}
+}

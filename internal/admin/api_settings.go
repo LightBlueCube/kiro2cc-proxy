@@ -64,13 +64,16 @@ type keyView struct {
 	AutoRetry    bool     `json:"auto_retry"`
 	// LimitTotal, Limits, and Spent are list-price USD; Limits and Spent
 	// are by quota group.
-	LimitTotal *float64                `json:"limit_total"`
-	Limits     map[string]float64      `json:"limits"`
-	Spent      map[string]float64      `json:"spent"`
-	Quota      map[string]keyQuotaView `json:"quota"`
-	Totals     keyTotalsView           `json:"totals"`
-	CreatedAt  time.Time               `json:"created_at"`
-	RevokedAt  *time.Time              `json:"revoked_at"`
+	LimitTotal  *float64                `json:"limit_total"`
+	Limits      map[string]float64      `json:"limits"`
+	Spent       map[string]float64      `json:"spent"`
+	Quota       map[string]keyQuotaView `json:"quota"`
+	Totals      keyTotalsView           `json:"totals"`
+	RiskHits    int                     `json:"risk_hits"`
+	BannedAt    *time.Time              `json:"banned_at"`
+	BannedUntil *time.Time              `json:"banned_until"`
+	CreatedAt   time.Time               `json:"created_at"`
+	RevokedAt   *time.Time              `json:"revoked_at"`
 }
 
 // keyQuotaView totals a key's attributed weekly-quota shares in one quota
@@ -186,6 +189,17 @@ func (h *Handler) buildKeyView(k store.Key, spent map[string]float64, totals key
 	}
 	if v.Totals.Models == nil {
 		v.Totals.Models = []modelTotalView{}
+	}
+	now := time.Now()
+	if k.Banned(now) {
+		bannedAt := k.BannedAt
+		v.BannedAt = &bannedAt
+		if !k.BannedUntil.IsZero() {
+			bannedUntil := k.BannedUntil
+			v.BannedUntil = &bannedUntil
+		}
+	} else if k.BannedAt.IsZero() {
+		v.RiskHits = k.RiskHits
 	}
 	if !k.RevokedAt.IsZero() {
 		revoked := k.RevokedAt
@@ -356,6 +370,16 @@ func (h *Handler) restoreKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.audit(r, "key_restored", hash)
+	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+func (h *Handler) enableKey(w http.ResponseWriter, r *http.Request) {
+	hash := r.PathValue("hash")
+	if err := h.control.EnableKey(r.Context(), hash); err != nil {
+		h.fail(w, "enable key", err)
+		return
+	}
+	h.audit(r, "key_enabled", hash)
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 

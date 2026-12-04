@@ -177,3 +177,39 @@ func TestPinnedFlaggedPromptIsRefusedAfterItsFlagEnded(t *testing.T) {
 		t.Fatalf("after unpinning = %+v", ok)
 	}
 }
+
+func TestOnRiskControlCallbackAndBannedCaller(t *testing.T) {
+	h := newHarness(t, 1, nil)
+	ctx := context.Background()
+	var hits []string
+	h.gw.SetOnRiskControl(func(keyHash, keyName string) {
+		hits = append(hits, keyHash+":"+keyName)
+	})
+
+	// Hit 1: upstream risk control invokes callback.
+	if r := h.complete(ctx, "alice", riskRequest(riskSystem, "@risk429")); r.err == nil || r.err.Kind != conv.ErrRiskControl {
+		t.Fatalf("upstream hit = %+v", r)
+	}
+	// Hit 2: local flagged-prompt check also invokes callback.
+	if r := h.complete(ctx, "alice", riskRequest(riskSystem, "hello")); r.err == nil || r.err.Kind != conv.ErrRiskControl {
+		t.Fatalf("flagged hit = %+v", r)
+	}
+	if len(hits) != 2 || hits[0] != "hash-alice:alice" || hits[1] != "hash-alice:alice" {
+		t.Fatalf("callback hits = %v, want 2 for hash-alice:alice", hits)
+	}
+
+	// Already-banned caller fails immediately in serve without touching agy or re-triggering callback.
+	bannedCaller := conv.Caller{KeyHash: "hash-alice", Name: "alice", BannedAt: time.Now()}
+	var bannedErr *conv.Error
+	for ev := range h.gw.Complete(ctx, bannedCaller, riskRequest("Clean prompt.", "hello")) {
+		if ev.Err != nil {
+			bannedErr = ev.Err
+		}
+	}
+	if bannedErr == nil || bannedErr.Kind != conv.ErrRiskControl || !strings.Contains(bannedErr.Message, "re-enable") {
+		t.Fatalf("banned caller err = %+v", bannedErr)
+	}
+	if len(hits) != 2 {
+		t.Fatalf("banned caller must not count as a new risk hit: %v", hits)
+	}
+}

@@ -330,12 +330,28 @@ function advancedKeyEditor(accounts, k) {
 function keyCell(k) {
   const created = t("keys.created", { date: fmt.date(k.created_at) });
   const revoked = k.revoked_at && t("keys.revoked", { date: fmt.date(k.revoked_at) });
+  const banned = !k.revoked_at && k.banned_at && (k.banned_until
+    ? t("keys.banned_until", { time: fmt.time(k.banned_until) })
+    : t("keys.banned"));
+  const hits = !k.revoked_at && !k.banned_at && k.risk_hits > 0
+    ? t("keys.risk_hits", { count: k.risk_hits })
+    : null;
   const info = stack(k.name, hashText(k.hash), k.note,
     h("span", { class: "nowrap", title: fmt.time(k.created_at) }, created));
-  if (!revoked) return info;
-  info.className = "key-info";
-  return h("div", {}, info,
-    h("div", { class: "sub" }, h("span", { class: "bad nowrap", title: fmt.time(k.revoked_at) }, revoked)));
+  if (revoked) {
+    info.className = "key-info";
+    return h("div", {}, info,
+      h("div", { class: "sub" }, h("span", { class: "bad nowrap", title: fmt.time(k.revoked_at) }, revoked)));
+  }
+  if (banned) {
+    return h("div", {}, info,
+      h("div", { class: "sub" }, h("span", { class: "bad nowrap", title: fmt.time(k.banned_at) }, banned)));
+  }
+  if (hits) {
+    return h("div", {}, info,
+      h("div", { class: "sub" }, h("span", { class: "warn nowrap" }, hits)));
+  }
+  return info;
 }
 
 // accessCell shows how many models a key may use over its worker limit and
@@ -542,6 +558,7 @@ views.keys = container => {
             h("button", { onclick: e => restore(k, e.target) }, t("keys.restore")),
             h("button", { class: "danger", onclick: e => remove(k, e.target) }, t("keys.delete")))
           : h("div", { class: "actions" },
+            k.banned_at ? h("button", { onclick: e => enableKey(k, e.target) }, t("keys.enable")) : null,
             h("button", { onclick: () => editKey(k) }, t("keys.edit")),
             h("button", { class: "danger", onclick: e => revoke(k, e.target) }, t("keys.revoke"))) },
     ], data.keys, k => k.revoked_at ? "revoked" : ""));
@@ -643,6 +660,10 @@ views.keys = container => {
 
   function restore(k, button) {
     guarded(async () => { await api("POST", `keys/${k.hash}/restore`); await load(); }, button);
+  }
+
+  function enableKey(k, button) {
+    guarded(async () => { await api("POST", `keys/${k.hash}/enable`); await load(); }, button);
   }
 
   function remove(k, button) {
@@ -815,6 +836,8 @@ views.settings = (container, openTopic) => {
         .map(([id, name]) => h("option", { value: id }, name))));
     const riskControl = h("input", { type: "checkbox", checked: s.risk_control });
     const flaggedRetention = h("input", { type: "number", min: 1, max: 3650, value: s.flagged_prompt_retention_days });
+    const riskBanThreshold = h("input", { type: "number", min: 0, max: 1000, value: s.risk_ban_threshold });
+    const riskBanDuration = h("input", { value: s.risk_ban_duration, pattern: "[0-9hms.]+", placeholder: t("settings.risk.ban_duration.placeholder") });
     const refuseHarness = h("input", { type: "checkbox", checked: s.refuse_harness_prompts });
     // The harness signatures are edited as JSON; ↺ puts back the built-in list.
     const signaturesJSON = list => JSON.stringify(list, null, 2);
@@ -850,6 +873,7 @@ views.settings = (container, openTopic) => {
           fallback_proxy: fallback.value.trim(), allow_direct: direct.checked, egress_rules: ruleLines(egressRules.value),
           capture_upstream: capture.checked, capture_response_mib: Number(captureLimit.value),
           risk_control: riskControl.checked, flagged_prompt_retention_days: Number(flaggedRetention.value),
+          risk_ban_threshold: Number(riskBanThreshold.value), risk_ban_duration: riskBanDuration.value.trim(),
           warmup_full_pools: warmupFullPools.checked, warmup_models: readWarmupModels(),
         });
         toast(t("common.saved"));
@@ -902,7 +926,9 @@ views.settings = (container, openTopic) => {
         h("summary", {}, t("flagged.title")),
         h("div", { class: "row" },
           h("span", { class: "with-reset" }, h("label", { class: "check" }, riskControl, t("settings.risk.enable")), resetButton(riskControl, d.risk_control)),
-          h("label", {}, t("settings.risk.retention"), withReset(flaggedRetention, d.flagged_prompt_retention_days))),
+          h("label", {}, t("settings.risk.retention"), withReset(flaggedRetention, d.flagged_prompt_retention_days)),
+          h("label", {}, t("settings.risk.ban_threshold"), withReset(riskBanThreshold, d.risk_ban_threshold)),
+          h("label", {}, t("settings.risk.ban_duration"), withReset(riskBanDuration, d.risk_ban_duration))),
         h("p", { class: "muted" }, t("flagged.note")),
         flaggedList),
       topic(t("settings.prices"),

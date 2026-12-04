@@ -70,6 +70,9 @@ var migrations = []string{
 		auto_retry    INTEGER NOT NULL DEFAULT 0,
 		limit_total   REAL,
 		limits        TEXT NOT NULL DEFAULT '{}',
+		risk_hits     INTEGER NOT NULL DEFAULT 0,
+		banned_at     INTEGER,
+		banned_until  INTEGER,
 		created_at    INTEGER NOT NULL DEFAULT 0,
 		revoked_at    INTEGER
 	);

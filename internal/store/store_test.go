@@ -1053,3 +1053,90 @@ func TestSummarizeByHour(t *testing.T) {
 		t.Fatalf("EarliestRequest(missing) = %v, %v; want zero", earliestNone, err)
 	}
 }
+
+func TestKeyRiskHitsAndBan(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	if err := st.AddKey(ctx, Key{Hash: "h1", Name: "alice", CreatedAt: t0}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Threshold 0, unknown keys, and unbanned EnableKey are no-ops / ErrNotFound.
+	if banned, _, err := st.RecordKeyRiskHit(ctx, "h1", 0, t0, time.Hour); err != nil || banned {
+		t.Fatalf("threshold 0 = %v, %v", banned, err)
+	}
+	if banned, _, err := st.RecordKeyRiskHit(ctx, "system:test", 1, t0, time.Hour); err != nil || banned {
+		t.Fatalf("unknown key = %v, %v", banned, err)
+	}
+	if err := st.EnableKey(ctx, "h1", t0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("EnableKey on unbanned key = %v, want ErrNotFound", err)
+	}
+
+	// Hit 1 of 2 records RiskHits=1 without banning.
+	if banned, _, err := st.RecordKeyRiskHit(ctx, "h1", 2, t0, 24*time.Hour); err != nil || banned {
+		t.Fatalf("hit 1 = %v, %v", banned, err)
+	}
+	keys, err := st.Keys(ctx)
+	if err != nil || keys[0].RiskHits != 1 || keys[0].Banned(t0) {
+		t.Fatalf("after hit 1 = %+v, %v", keys, err)
+	}
+
+	// Hit 2 of 2 triggers a 24h temporary ban and resets RiskHits to 0.
+	banned, until, err := st.RecordKeyRiskHit(ctx, "h1", 2, t0.Add(time.Minute), 24*time.Hour)
+	if err != nil || !banned || !until.Equal(t0.Add(time.Minute+24*time.Hour)) {
+		t.Fatalf("hit 2 = %v, %v, %v", banned, until, err)
+	}
+	keys, _ = st.Keys(ctx)
+	if keys[0].RiskHits != 0 || !keys[0].Banned(t0.Add(time.Hour)) || keys[0].Banned(until) {
+		t.Fatalf("during/after temporary ban = %+v", keys[0])
+	}
+
+	// Once the temporary ban expires, hits start fresh from 0; EnableKey on an expired ban is ErrNotFound.
+	if err := st.EnableKey(ctx, "h1", until); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("EnableKey after expiry = %v, want ErrNotFound", err)
+	}
+	if banned, _, err := st.RecordKeyRiskHit(ctx, "h1", 2, until.Add(time.Second), 0); err != nil || banned {
+		t.Fatalf("first hit after expiry = %v, %v", banned, err)
+	}
+	keys, _ = st.Keys(ctx)
+	if keys[0].RiskHits != 1 || !keys[0].BannedAt.IsZero() || !keys[0].BannedUntil.IsZero() {
+		t.Fatalf("after first post-expiry hit = %+v", keys[0])
+	}
+
+	// Manual ban (duration <= 0) stays active indefinitely until EnableKey.
+	banned, until, err = st.RecordKeyRiskHit(ctx, "h1", 2, until.Add(2*time.Second), 0)
+	if err != nil || !banned || !until.IsZero() {
+		t.Fatalf("manual ban = %v, %v, %v", banned, until, err)
+	}
+	keys, _ = st.Keys(ctx)
+	if !keys[0].Banned(t0.Add(365 * 24 * time.Hour)) {
+		t.Fatalf("manual ban should not expire: %+v", keys[0])
+	}
+	if err := st.EnableKey(ctx, "h1", t0.Add(2*time.Hour)); err != nil {
+		t.Fatalf("EnableKey = %v", err)
+	}
+	keys, _ = st.Keys(ctx)
+	if keys[0].Banned(t0.Add(2*time.Hour)) || keys[0].RiskHits != 0 || !keys[0].BannedAt.IsZero() {
+		t.Fatalf("after EnableKey = %+v", keys[0])
+	}
+
+	// RevokeKey clears any active ban so restoring returns a clean key.
+	if banned, _, err := st.RecordKeyRiskHit(ctx, "h1", 1, t0.Add(3*time.Hour), 0); err != nil || !banned {
+		t.Fatalf("re-ban = %v, %v", banned, err)
+	}
+	if err := st.RevokeKey(ctx, "h1", t0.Add(4*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RestoreKey(ctx, "h1"); err != nil {
+		t.Fatal(err)
+	}
+	keys, _ = st.Keys(ctx)
+	if keys[0].Banned(t0.Add(4*time.Hour)) || keys[0].RiskHits != 0 {
+		t.Fatalf("after revoke+restore = %+v", keys[0])
+	}
+}
