@@ -160,3 +160,51 @@ func TestTestAccountBypassesPausedAndDisabledStates(t *testing.T) {
 		})
 	}
 }
+
+func TestRefreshAndTestRestartIdleVerifyingAccount(t *testing.T) {
+	e := newWarmupEnv(t)
+	ctx := context.Background()
+
+	acct, err := e.ctl.AddAccount(ctx, "main", []string{agytest.EnvRun + "=1"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ctl.RefreshAccount(ctx, acct.ID()); err != nil {
+		t.Fatal(err)
+	}
+	procs := acct.LiveProcs()
+	if len(procs) != 1 {
+		t.Fatalf("live procs = %d, want 1", len(procs))
+	}
+	initialPID := procs[0].PID()
+
+	// Healthy RefreshAccount keeps the existing agy process.
+	if err := e.ctl.RefreshAccount(ctx, acct.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if after := acct.LiveProcs(); len(after) != 1 || after[0].PID() != initialPID {
+		t.Fatalf("healthy refresh restarted agy: before %d, after %v", initialPID, after)
+	}
+
+	// RefreshAccount while Verify is set restarts the idle agy process so a
+	// cached HTTP 200 loadCodeAssist response is discarded.
+	acct.SetVerification(true, "https://accounts.google.com/v")
+	if err := e.ctl.RefreshAccount(ctx, acct.ID()); err != nil {
+		t.Fatal(err)
+	}
+	afterRefresh := acct.LiveProcs()
+	if len(afterRefresh) != 1 || afterRefresh[0].PID() == initialPID {
+		t.Fatalf("verifying refresh did not restart agy: before %d, after %v", initialPID, afterRefresh)
+	}
+	refreshPID := afterRefresh[0].PID()
+
+	// TestAccount while Verify is set also restarts the idle agy process.
+	acct.SetVerification(true, "https://accounts.google.com/v")
+	if _, err := e.ctl.TestAccount(ctx, acct.ID(), ""); err != nil {
+		t.Fatal(err)
+	}
+	afterTest := acct.LiveProcs()
+	if len(afterTest) != 1 || afterTest[0].PID() == refreshPID {
+		t.Fatalf("verifying test did not restart agy: before %d, after %v", refreshPID, afterTest)
+	}
+}

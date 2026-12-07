@@ -99,3 +99,77 @@ func TestWatchVerificationKeepsOnlyHTTPSLinks(t *testing.T) {
 		t.Fatalf("a clear reports once: %+v", *reports)
 	}
 }
+
+const loadCodeAssistIneligible = `{
+  "allowedTiers": [{"id": "standard-tier", "usesGcpTos": true}],
+  "ineligibleTiers": [{
+    "reasonCode": "VALIDATION_REQUIRED",
+    "tierId": "free-tier",
+    "validationErrorMessage": "Verify your account to continue.",
+    "validationUrl": "https://accounts.google.com/v3/signin/continue?plt=FAKE&sarp=1&flowName=GlifWebSignIn&authuser"
+  }],
+  "isWorkspaceUser": false
+}`
+
+const loadCodeAssistVerifyLink = "https://accounts.google.com/v3/signin/continue?plt=FAKE&sarp=1&flowName=GlifWebSignIn&authuser"
+
+const subscriptionRequiredRefusal = `{"error": {"code": 403, "message": "You do not have a valid license of this product. (#3501)", "status": "PERMISSION_DENIED",
+  "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "SUBSCRIPTION_REQUIRED", "domain": "cloudaicompanion.googleapis.com"}]}}`
+
+func TestWatchVerificationReadsLoadCodeAssist200IneligibleTiers(t *testing.T) {
+	s, reports := watched()
+	body := gzipped(t, loadCodeAssistIneligible)
+	resp := response("/v1internal:loadCodeAssist", http.StatusOK, body, "gzip")
+	s.watchVerification("main", resp)
+	if forwarded, _ := io.ReadAll(resp.Body); !bytes.Equal(forwarded, body) {
+		t.Fatal("agy must get the loadCodeAssist body as Google sent it")
+	}
+	if len(*reports) != 1 || (*reports)[0] == nil || (*reports)[0].URL != loadCodeAssistVerifyLink {
+		t.Fatalf("reports = %+v, want link %q", *reports, loadCodeAssistVerifyLink)
+	}
+
+	// Follow-up 200s on other paths and 403 SUBSCRIPTION_REQUIRED must keep verification active.
+	s.watchVerification("main", response("/v1internal:fetchAvailableModels", http.StatusOK, []byte("{}"), ""))
+	s.watchVerification("main", response("/v1internal:fetchUserInfo", http.StatusOK, []byte("{}"), ""))
+	s.watchVerification("main", response("/v1internal:retrieveUserQuotaSummary", http.StatusForbidden, []byte(subscriptionRequiredRefusal), ""))
+	if len(*reports) != 1 {
+		t.Fatalf("verification cleared unexpectedly: %+v", *reports)
+	}
+
+	// A healthy loadCodeAssist 200 clears verification.
+	healthy := `{"currentTier": {"id": "free-tier"}, "cloudaicompanionProject": "proj-123"}`
+	s.watchVerification("main", response("/v1internal:loadCodeAssist", http.StatusOK, []byte(healthy), ""))
+	if len(*reports) != 2 || (*reports)[1] != nil {
+		t.Fatalf("reports after healthy loadCodeAssist = %+v", *reports)
+	}
+}
+
+func TestWatchVerificationLoadCodeAssist200EdgeCases(t *testing.T) {
+	s, reports := watched()
+
+	// Active currentTier or paidTier takes precedence over ineligibleTiers.
+	withCurrent := `{"currentTier": {"id": "free-tier"}, "ineligibleTiers": [{"reasonCode": "VALIDATION_REQUIRED", "validationUrl": "` + loadCodeAssistVerifyLink + `"}]}`
+	withPaid := `{"paidTier": {"id": "g1-pro-tier"}, "ineligibleTiers": [{"reasonCode": "VALIDATION_REQUIRED", "validationUrl": "` + loadCodeAssistVerifyLink + `"}]}`
+	otherReason := `{"ineligibleTiers": [{"reasonCode": "UNSUPPORTED_LOCATION", "validationUrl": "` + loadCodeAssistVerifyLink + `"}]}`
+	otherPath := loadCodeAssistIneligible
+	s.watchVerification("main", response("/v1internal:loadCodeAssist", http.StatusOK, []byte(withCurrent), ""))
+	s.watchVerification("main", response("/v1internal:loadCodeAssist", http.StatusOK, []byte(withPaid), ""))
+	s.watchVerification("main", response("/v1internal:loadCodeAssist", http.StatusOK, []byte(otherReason), ""))
+	s.watchVerification("main", response("/v1internal:fetchAvailableModels", http.StatusOK, []byte(otherPath), ""))
+	if len(*reports) != 0 {
+		t.Fatalf("unexpected reports = %+v", *reports)
+	}
+
+	// Unsafe URL is dropped while verification is still flagged; later valid entry wins.
+	unsafeOnly := `{"ineligibleTiers": [{"reasonCode": "VALIDATION_REQUIRED", "validationUrl": "javascript:alert(1)"}]}`
+	s.watchVerification("main", response("/v1internal:loadCodeAssist", http.StatusOK, []byte(unsafeOnly), ""))
+	if len(*reports) != 1 || (*reports)[0] == nil || (*reports)[0].URL != "" {
+		t.Fatalf("unsafe url reports = %+v", *reports)
+	}
+
+	secondValid := `{"ineligibleTiers": [{"reasonCode": "VALIDATION_REQUIRED", "validationUrl": "http://insecure.example/v"}, {"reasonCode": "VALIDATION_REQUIRED", "validationUrl": "` + loadCodeAssistVerifyLink + `"}]}`
+	s.watchVerification("main", response("/v1internal:loadCodeAssist", http.StatusOK, []byte(secondValid), ""))
+	if len(*reports) != 2 || (*reports)[1] == nil || (*reports)[1].URL != loadCodeAssistVerifyLink {
+		t.Fatalf("fallback valid url reports = %+v", *reports)
+	}
+}

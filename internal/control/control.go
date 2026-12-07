@@ -933,11 +933,16 @@ func (c *Control) UpstreamModels(account string) []cloudcode.AgentModel {
 // RefreshAccount samples the account's quota, starting its agy when none
 // runs. Google's earlier refusals for a missing verification are
 // forgotten first, so the refresh checks again whether it still wants
-// one.
+// one; when the account awaits verification and is idle, its agy is
+// restarted so an in-memory cached HTTP 200 loadCodeAssist response does
+// not hide the fresh check.
 func (c *Control) RefreshAccount(ctx context.Context, id string) error {
 	account := c.cfg.Pool.Account(id)
 	if account == nil {
 		return store.ErrNotFound
+	}
+	if st := account.Status(); st.Verify && st.Turns == 0 {
+		account.Restart()
 	}
 	c.cfg.CloudCode.ClearVerification(id)
 	_, err := c.cfg.Monitor.Refresh(ctx, account)

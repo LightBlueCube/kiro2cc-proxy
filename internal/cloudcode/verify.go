@@ -7,19 +7,28 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
-// Google answers Cloud Code calls of an account its owner must verify
-// first (phone or QR check in a browser) with a 403 like this one, posted
-// in lbjlaq/Antigravity-Manager#2362 and seen in agy 1.5.3's worker log:
+// Google asks an account's owner to verify (phone/SMS or QR check in a
+// browser) in two ways on Cloud Code:
 //
-//	{"error": {"code": 403, "message": "Verify your account to continue.", "status": "PERMISSION_DENIED",
-//	  "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "VALIDATION_REQUIRED",
-//	    "metadata": {"validation_url": "https://accounts.google.com/signin/continue?…", …}}, …]}}
+//  1. A 403 refusal on Cloud Code calls (lbjlaq/Antigravity-Manager#2362):
+//     {"error": {"code": 403, "message": "Verify your account to continue.", "status": "PERMISSION_DENIED",
+//     "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "VALIDATION_REQUIRED",
+//     "metadata": {"validation_url": "https://accounts.google.com/signin/continue?…", …}}, …]}}
 //
-// agy's language server passes on only the message, so the proxy reads
-// the link from the response it forwards.
-const validationRequired = "VALIDATION_REQUIRED"
+//  2. An HTTP 200 /v1internal:loadCodeAssist response with no currentTier and
+//     an ineligibleTiers entry carrying reasonCode "VALIDATION_REQUIRED" and
+//     validationUrl (followed by 403 SUBSCRIPTION_REQUIRED #3501 on quota and
+//     generation calls because loadCodeAssist returned no project).
+//
+// agy's language server does not surface the validation link over ACP, so the
+// proxy reads it from the responses it forwards without altering the body.
+const (
+	validationRequired   = "VALIDATION_REQUIRED"
+	loadCodeAssistSuffix = "/v1internal:loadCodeAssist"
+)
 
 // maxErrorBytes bounds the error bodies read; longer ones pass unread.
 const maxErrorBytes = 64 << 10
@@ -36,8 +45,9 @@ type Verification struct {
 type VerificationFunc func(*Verification)
 
 // watchVerification tracks, per account, the calls (paths) Google refused
-// for a missing verification. It reports each refusal, and nil once each
-// refused call succeeded.
+// for a missing verification (both 403 ErrorInfo refusals and HTTP 200
+// loadCodeAssist responses with VALIDATION_REQUIRED ineligibleTiers). It
+// reports each refusal, and nil once each refused call succeeded.
 func (s *Server) watchVerification(account string, resp *http.Response) {
 	path := resp.Request.URL.Path
 	switch {
@@ -46,23 +56,37 @@ func (s *Server) watchVerification(account string, resp *http.Response) {
 		if !ok {
 			return
 		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.refused[account] == nil {
-			s.refused[account] = map[string]string{}
-		}
-		s.refused[account][path] = link
-		s.reportLocked(account, &Verification{URL: link})
-	case resp.StatusCode/100 == 2:
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if _, ok := s.refused[account][path]; !ok {
+		s.recordVerification(account, path, link)
+	case resp.StatusCode == http.StatusOK && strings.HasSuffix(path, loadCodeAssistSuffix):
+		if link, ok := loadCodeAssistVerificationLink(resp); ok {
+			s.recordVerification(account, path, link)
 			return
 		}
-		delete(s.refused[account], path)
-		if len(s.refused[account]) == 0 {
-			s.reportLocked(account, nil)
-		}
+		s.clearPathVerification(account, path)
+	case resp.StatusCode/100 == 2:
+		s.clearPathVerification(account, path)
+	}
+}
+
+func (s *Server) recordVerification(account, path, link string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.refused[account] == nil {
+		s.refused[account] = map[string]string{}
+	}
+	s.refused[account][path] = link
+	s.reportLocked(account, &Verification{URL: link})
+}
+
+func (s *Server) clearPathVerification(account, path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.refused[account][path]; !ok {
+		return
+	}
+	delete(s.refused[account], path)
+	if len(s.refused[account]) == 0 {
+		s.reportLocked(account, nil)
 	}
 }
 
@@ -111,13 +135,53 @@ func verificationLink(resp *http.Response) (string, bool) {
 		if d.Reason != validationRequired {
 			continue
 		}
-		link := d.Metadata.ValidationURL
-		if u, err := url.Parse(link); err != nil || u.Scheme != "https" || u.Host == "" {
-			link = ""
-		}
-		return link, true
+		return validHTTPSURL(d.Metadata.ValidationURL), true
 	}
 	return "", false
+}
+
+// loadCodeAssistVerificationLink reads an HTTP 200 loadCodeAssist response for
+// an ineligibleTiers VALIDATION_REQUIRED entry when the account has no active
+// tier, leaving resp.Body intact for agy.
+func loadCodeAssistVerificationLink(resp *http.Response) (string, bool) {
+	raw, ok := readErrorBody(resp)
+	if !ok {
+		return "", false
+	}
+
+	var payload struct {
+		CurrentTier     *struct{} `json:"currentTier"`
+		PaidTier        *struct{} `json:"paidTier"`
+		IneligibleTiers []struct {
+			ReasonCode    string `json:"reasonCode"`
+			ValidationURL string `json:"validationUrl"`
+		} `json:"ineligibleTiers"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return "", false
+	}
+	if payload.CurrentTier != nil || payload.PaidTier != nil {
+		return "", false
+	}
+	found := false
+	for _, tier := range payload.IneligibleTiers {
+		if tier.ReasonCode != validationRequired {
+			continue
+		}
+		found = true
+		if link := validHTTPSURL(tier.ValidationURL); link != "" {
+			return link, true
+		}
+	}
+	return "", found
+}
+
+func validHTTPSURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return ""
+	}
+	return raw
 }
 
 // readErrorBody reads an error response's body, decoded, and puts it back

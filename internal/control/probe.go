@@ -71,6 +71,9 @@ func (c *Control) TestAccount(ctx context.Context, id, model string) (AccountTes
 		call.Model, call.Slug, call.Effort, call.Group = resolved.Model, resolved.Slug, resolved.Effort, resolved.Group
 	}
 
+	if st := account.Status(); st.Verify && st.Turns == 0 {
+		account.Restart()
+	}
 	if c.cfg.CloudCode != nil {
 		c.cfg.CloudCode.ClearVerification(id)
 	}
