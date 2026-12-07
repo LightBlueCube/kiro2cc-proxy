@@ -284,20 +284,24 @@ function limitEditor(groups, k) {
 }
 
 function keyAccountPicker(accounts, selected) {
-  const known = new Map(accounts.map(a => [a.id, a.name]));
+  const known = new Map(accounts.map(a => [a.id, a]));
   const boxes = [];
   const list = h("div", { class: "picker" });
-  const add = (id, label, checked, removed) => {
+  const add = (id, label, checked, removed, dedicated) => {
     const existing = boxes.find(b => b.value === id);
     if (existing) { existing.checked ||= checked; return; }
     const box = h("input", { type: "checkbox", value: id, checked });
     boxes.push(box);
-    list.append(h("label", { class: "check", title: removed ? t("keys.accounts.removed") : null },
+    const title = removed ? t("keys.accounts.removed") : (dedicated ? t("accounts.dedicated.hint") : null);
+    list.append(h("label", { class: "check", title },
       box, removed ? h("span", { class: "mono muted" }, label) : label));
   };
-  for (const a of accounts) add(a.id, a.name, selected.includes(a.id), false);
+  for (const a of accounts) {
+    const label = a.dedicated ? t("keys.accounts.dedicated_label", { name: a.name }) : a.name;
+    add(a.id, label, selected.includes(a.id), false, a.dedicated);
+  }
   for (const id of selected) {
-    if (!known.has(id)) add(id, t("keys.accounts.removed_label", { id: shortHash(id) }), true, true);
+    if (!known.has(id)) add(id, t("keys.accounts.removed_label", { id: shortHash(id) }), true, true, false);
   }
   return {
     node: boxes.length ? list : h("p", { class: "sub" }, t("keys.accounts.none")),
@@ -1173,6 +1177,7 @@ views.accounts = container => {
   function makeRoutingPanel(a) {
     const accountID = a.id;
     const priority = h("input", { type: "number", step: 1, value: String(a.priority), style: "width:90px" });
+    const dedicated = h("input", { type: "checkbox", checked: Boolean(a.dedicated) });
     let known = Boolean(a.models);
     let models = accountModelPicker(a.models, a.allowed_models);
     const modelsBox = h("div", {}, models.node);
@@ -1187,6 +1192,7 @@ views.accounts = container => {
       runCardAction(accountID, event.submitter, async snap => {
         await api("PUT", `accounts/${encodeURIComponent(accountID)}/routing`, {
           priority: Math.trunc(Number(priority.value) || 0),
+          dedicated: dedicated.checked,
           allowed_models: models.read(),
         });
         routings.delete(accountID);
@@ -1197,7 +1203,8 @@ views.accounts = container => {
     const node = h("form", { class: "card", onsubmit: save },
       h("h3", {}, t("accounts.routing.title")),
       h("div", { class: "row" },
-        h("label", { title: t("accounts.routing.priority.hint") }, t("accounts.routing.priority"), priority)),
+        h("label", { title: t("accounts.routing.priority.hint") }, t("accounts.routing.priority"), priority),
+        h("label", { class: "check", title: t("accounts.routing.dedicated.hint") }, dedicated, t("accounts.routing.dedicated"))),
       h("div", { class: "field" }, t("accounts.routing.models"), modelsBox),
       h("div", { class: "row", style: "margin-top:8px" },
         h("button", { type: "submit", class: "primary" }, t("common.save")),
@@ -1415,7 +1422,10 @@ views.accounts = container => {
       ? a.allowed_models.filter(id => a.models.some(m => m.id === id))
       : a.allowed_models;
     setChildren(entry.body,
-      h("div", { class: "row" }, h("h2", { class: "grow" }, a.name, " ", hashText(a.id)), status(a)),
+      h("div", { class: "row" },
+        h("h2", { class: "grow" }, a.name, " ", hashText(a.id)),
+        a.dedicated ? h("span", { class: "badge muted", title: t("accounts.dedicated.hint") }, t("account.dedicated")) : null,
+        status(a)),
       a.user ? h("p", {}, `${a.user.email} · ${a.user.tier || a.user.plan}`) : null,
       a.disabled ? h("p", { class: "bad" }, a.disabled) : null,
       a.auth_recheck ? h("p", { class: "warn" }, t("accounts.auth_recheck", { error: a.auth_recheck })) : null,
@@ -1443,7 +1453,8 @@ views.accounts = container => {
       : a.verify ? t("account.needs_verification") : "";
   }
 
-  const accountHover = accounts => accounts.map(a => joined(a.name, outOfRotation(a))).join("\n");
+  const accountNote = a => outOfRotation(a) || (a.dedicated ? t("account.dedicated") : "");
+  const accountHover = accounts => accounts.map(a => joined(a.name, accountNote(a))).join("\n");
   const accountSummary = accounts => accounts[0].name + (accounts.length > 1 ? ` (+${accounts.length - 1})` : "");
 
   // accountSet shows the first account in rotation and how many more
@@ -1457,11 +1468,13 @@ views.accounts = container => {
   }
 
   // modelGroups gathers the models accounts reported into available,
-  // quota-exhausted, manually disabled (excluded by allowed_models),
-  // out-of-rotation (no account in rotation), and upstream-unavailable
-  // sets, each grouped by the set of accounts.
+  // dedicated (only offered by dedicated accounts), quota-exhausted,
+  // manually disabled (excluded by allowed_models), out-of-rotation (no
+  // account in rotation), and upstream-unavailable sets, each grouped by
+  // the set of accounts.
   function modelGroups(accounts) {
     const available = new Map();
+    const dedicated = new Map();
     const exhausted = new Map();
     const manuallyDisabled = new Map();
     const inactive = new Map();
@@ -1480,25 +1493,31 @@ views.accounts = container => {
         if (outOfRotation(a)) add(inactive, m, a);
         else if (!allowsModel(a, m.id)) add(manuallyDisabled, m, a);
         else if (quotaExhausted(a, m)) add(exhausted, m, a);
+        else if (a.dedicated) add(dedicated, m, a);
         else add(available, m, a);
       }
       for (const m of a.unavailable) add(disabled, m, a);
     }
+    for (const [id] of dedicated) {
+      if (available.has(id)) dedicated.delete(id);
+    }
     for (const [id, m] of exhausted) {
-      if (!available.has(id)) continue;
-      available.get(id).exhaustedOn = m.accounts;
+      const target = available.get(id) || dedicated.get(id);
+      if (!target) continue;
+      target.exhaustedOn = m.accounts;
       exhausted.delete(id);
     }
     for (const [id, m] of manuallyDisabled) {
-      if (!available.has(id)) continue;
-      available.get(id).manuallyDisabledOn = m.accounts;
+      const target = available.get(id) || dedicated.get(id);
+      if (!target) continue;
+      target.manuallyDisabledOn = m.accounts;
       manuallyDisabled.delete(id);
     }
     for (const [id] of inactive) {
-      if (available.has(id) || exhausted.has(id) || manuallyDisabled.has(id)) inactive.delete(id);
+      if (available.has(id) || dedicated.has(id) || exhausted.has(id) || manuallyDisabled.has(id)) inactive.delete(id);
     }
     for (const [id, m] of disabled) {
-      const target = available.get(id) || exhausted.get(id) || manuallyDisabled.get(id) || inactive.get(id);
+      const target = available.get(id) || dedicated.get(id) || exhausted.get(id) || manuallyDisabled.get(id) || inactive.get(id);
       if (!target) continue;
       target.disabledOn = m.accounts;
       disabled.delete(id);
@@ -1515,11 +1534,12 @@ views.accounts = container => {
     const unavailableCount = new Set([...exhausted.keys(), ...manuallyDisabled.keys(), ...inactive.keys(), ...disabled.keys()]).size;
     return {
       available: group(available),
+      dedicated: group(dedicated),
       exhausted: group(exhausted),
       manuallyDisabled: group(manuallyDisabled),
       inactive: group(inactive),
       unavailable: group(disabled),
-      counts: [available.size, unavailableCount],
+      counts: [available.size, dedicated.size, unavailableCount],
     };
   }
 
@@ -1555,12 +1575,15 @@ views.accounts = container => {
   const modelsFold = h("details", { class: "card fold models" }, modelsSummary, modelsBody);
 
   function renderModels(accounts) {
-    const { available, exhausted, manuallyDisabled, inactive, unavailable, counts } = modelGroups(accounts);
+    const { available, dedicated, exhausted, manuallyDisabled, inactive, unavailable, counts } = modelGroups(accounts);
     const unreported = accounts.filter(a => !a.models).length;
     modelsSummary.textContent = joined(t("accounts.models.title"), t("accounts.models.available", { count: counts[0] }),
-      counts[1] ? t("accounts.models.unavailable", { count: counts[1] }) : "");
+      counts[1] ? t("accounts.models.dedicated", { count: counts[1] }) : "",
+      counts[2] ? t("accounts.models.unavailable", { count: counts[2] }) : "");
     modelsBody.replaceChildren(
       ...available.map(g => h("div", { class: "model-group" }, h("h3", {}, accountSet(g.accounts)), modelTable(g.models, false))),
+      ...dedicated.map(g => h("div", { class: "model-group" },
+        h("h3", {}, t("accounts.models.dedicated_on"), " ", accountSet(g.accounts)), modelTable(g.models, false))),
       ...exhausted.map(g => h("div", { class: "model-group" },
         h("h3", { class: "warn" }, t("accounts.models.exhausted_on"), " ", accountSet(g.accounts)), modelTable(g.models, true))),
       ...manuallyDisabled.map(g => h("div", { class: "model-group" },

@@ -2986,7 +2986,7 @@ func TestAccountPriorityAndAllowedModels(t *testing.T) {
 
 	// alice prefers acct0 by hash, but acct1 has higher priority.
 	alice := userPreferring(t, h.p, "acct0")
-	acct1.SetRouting(5, nil)
+	acct1.SetRouting(5, false, nil)
 	first := h.complete(ctx, alice, conv.Request{Model: "gemini-3.8-flash", Messages: []conv.Message{user("hello")}})
 	if first.err != nil {
 		t.Fatalf("first = %+v", first.err)
@@ -3032,7 +3032,7 @@ func TestAccountPriorityAndAllowedModels(t *testing.T) {
 	}
 
 	// Limit acct1 to gemini-3.8-flash: claude skips acct1 and runs on acct0.
-	acct1.SetRouting(5, []string{"gemini-3.8-flash"})
+	acct1.SetRouting(5, false, []string{"gemini-3.8-flash"})
 	if r := h.complete(ctx, alice, conv.Request{Model: "claude-opus-5-5", Messages: []conv.Message{user("claude")}}); r.err != nil {
 		t.Fatalf("claude = %+v", r.err)
 	}
@@ -3043,7 +3043,7 @@ func TestAccountPriorityAndAllowedModels(t *testing.T) {
 	// Disallow gemini-3.8-flash on acct1: alice's warm session on acct1
 	// cannot continue there. The client is told, and its retry replays on
 	// acct0.
-	acct1.SetRouting(5, []string{"claude-opus-5-5"})
+	acct1.SetRouting(5, false, []string{"claude-opus-5-5"})
 	continued := conv.Request{
 		Model:    "gemini-3.8-flash",
 		Messages: []conv.Message{user("hello"), {Role: conv.RoleAssistant, Text: first.text}, user("again")},
@@ -3060,8 +3060,8 @@ func TestAccountPriorityAndAllowedModels(t *testing.T) {
 
 	// A model disallowed on every account is not offered, even when an
 	// out-of-rotation account has not reported its catalog yet.
-	acct0.SetRouting(0, []string{"gemini-3.8-flash"})
-	acct1.SetRouting(5, []string{"gemini-3.8-flash"})
+	acct0.SetRouting(0, false, []string{"gemini-3.8-flash"})
+	acct1.SetRouting(5, false, []string{"gemini-3.8-flash"})
 	pausedAcct, err := h.p.Add(pool.AccountConfig{ID: "acct-paused", Name: "acct-paused", Home: filepath.Join(t.TempDir(), "paused")})
 	if err != nil {
 		t.Fatal(err)
@@ -3079,7 +3079,7 @@ func TestAccountPriorityAndAllowedModels(t *testing.T) {
 
 	// Only acct1 allows claude-opus-5-5, and its claude-gpt quota is cooling
 	// down: no account can serve the model, so the error is ErrUnknownModel.
-	acct1.SetRouting(5, nil)
+	acct1.SetRouting(5, false, nil)
 	acct1.Cool("claude-gpt", time.Now().Add(time.Hour))
 	r := h.complete(ctx, alice, conv.Request{Model: "claude-opus-5-5", Messages: []conv.Message{user("no")}})
 	if r.err == nil || r.err.Kind != conv.ErrUnknownModel ||
@@ -3207,8 +3207,8 @@ func TestUnsupportedAccountSlotUntouched(t *testing.T) {
 	h.p.SetTurnsPerAccount(1)
 	ctx := context.Background()
 	acct0, acct1 := h.p.Account("acct0"), h.p.Account("acct1")
-	acct0.SetRouting(10, nil)
-	acct1.SetRouting(0, nil)
+	acct0.SetRouting(10, false, nil)
+	acct1.SetRouting(0, false, nil)
 
 	// Populate both accounts' catalogs.
 	if r := h.complete(ctx, "seed0", conv.Request{Model: "gemini-3.8-flash", Messages: []conv.Message{user("s0")}}); r.err != nil {
@@ -4393,8 +4393,8 @@ func TestUncertainAuthTriggersRecheckAndSwitchesBoundConversation(t *testing.T) 
 		}
 		h := newHarness(t, 2, map[int][]string{0: {"FAKE_AGY_AUTH_FILE=" + authFile}})
 		acct0, acct1 := h.p.Account("acct0"), h.p.Account("acct1")
-		acct0.SetRouting(10, nil)
-		acct1.SetRouting(0, nil)
+		acct0.SetRouting(10, false, nil)
+		acct1.SetRouting(0, false, nil)
 
 		var rechecked []string
 		h.gw.recheckAuth = func(account *pool.Account, reason error) {
@@ -4462,8 +4462,8 @@ func TestUncertainAuthTriggersRecheckAndSwitchesBoundConversation(t *testing.T) 
 	t.Run("definite_auth_disables_immediately_without_recheck", func(t *testing.T) {
 		h := newHarness(t, 2, map[int][]string{0: {"FAKE_AGY_AUTH_MODE=invalid_grant"}})
 		acct0, acct1 := h.p.Account("acct0"), h.p.Account("acct1")
-		acct0.SetRouting(10, nil)
-		acct1.SetRouting(0, nil)
+		acct0.SetRouting(10, false, nil)
+		acct1.SetRouting(0, false, nil)
 
 		recheckCalled := false
 		h.gw.recheckAuth = func(account *pool.Account, reason error) {
@@ -4490,8 +4490,8 @@ func TestUncertainAuthTriggersRecheckAndSwitchesBoundConversation(t *testing.T) 
 		}
 		h := newHarness(t, 2, map[int][]string{0: {"FAKE_AGY_AUTH_FILE=" + authFile}})
 		acct0, acct1 := h.p.Account("acct0"), h.p.Account("acct1")
-		acct0.SetRouting(10, nil)
-		acct1.SetRouting(0, nil)
+		acct0.SetRouting(10, false, nil)
+		acct1.SetRouting(0, false, nil)
 
 		var rechecked []string
 		h.gw.recheckAuth = func(account *pool.Account, reason error) {
@@ -4564,7 +4564,7 @@ func TestKeyAllowedAccounts(t *testing.T) {
 			2: {"FAKE_AGY_MODELS=gemini-3.8-flash-low"},
 		})
 		acct0, acct2 := h.p.Account("acct0"), h.p.Account("acct2")
-		acct0.SetRouting(10, nil) // highest priority, must still be ignored by acct1-pinned key
+		acct0.SetRouting(10, false, nil) // highest priority, must still be ignored by acct1-pinned key
 
 		var mu sync.Mutex
 		refreshed := map[string]int{}
@@ -4686,8 +4686,8 @@ func TestKeyAllowedAccounts(t *testing.T) {
 		h := newHarness(t, 3, map[int][]string{
 			1: {"FAKE_AGY_QUOTA=1"}, // acct1 hits long 2h quota cooldown
 		})
-		h.p.Account("acct0").SetRouting(10, nil)
-		h.p.Account("acct1").SetRouting(5, nil)
+		h.p.Account("acct0").SetRouting(10, false, nil)
+		h.p.Account("acct1").SetRouting(5, false, nil)
 
 		// Single-account key on acct1: no other allowed account exists, so long
 		// quota returns non-retryable 403 without switch notice or touching acct0/acct2.
@@ -4716,6 +4716,149 @@ func TestKeyAllowedAccounts(t *testing.T) {
 		}
 		if h.p.Account("acct0").Status().Procs != 0 {
 			t.Fatalf("acct0 was touched: %+v", h.p.Account("acct0").Status())
+		}
+	})
+}
+
+func TestDedicatedAccountRouting(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("default_pool_skips_dedicated_while_pinned_keys_use_it", func(t *testing.T) {
+		catalogs := map[string][]agy.ModelInfo{
+			"acct0": {
+				{ModelID: "gemini-3.8-flash-low", Name: "Gemini 3.8 Flash (Low)"},
+				{ModelID: "claude-opus-5-5-high", Name: "Claude Opus 5.5 (High)"},
+			},
+			"acct1": {
+				{ModelID: "gemini-3.8-flash-low", Name: "Gemini 3.8 Flash (Low)"},
+			},
+		}
+		h := newHarness(t, 2, map[int][]string{
+			0: {"FAKE_AGY_MODELS=gemini-3.8-flash-low,claude-opus-5-5-high"},
+			1: {"FAKE_AGY_MODELS=gemini-3.8-flash-low"},
+		})
+		acct0, acct1 := h.p.Account("acct0"), h.p.Account("acct1")
+		// acct0 has higher priority than acct1 but is dedicated (excluded from default routing).
+		acct0.SetRouting(10, true, nil)
+		acct1.SetRouting(0, false, nil)
+
+		var mu sync.Mutex
+		refreshed := map[string]int{}
+		h.gw.refresh = func(_ context.Context, account *pool.Account) error {
+			mu.Lock()
+			refreshed[account.ID()]++
+			mu.Unlock()
+			account.SetModels(catalogs[account.ID()])
+			return nil
+		}
+
+		// Unrestricted key only refreshes and routes to acct1, leaving acct0 untouched.
+		pubKey := conv.Caller{KeyHash: "hash-pub", Name: "pub"}
+		first := h.completeAs(ctx, pubKey, conv.Request{Model: "gemini-3.8-flash", Messages: []conv.Message{user("hi")}})
+		if first.err != nil {
+			t.Fatalf("pub first = %+v", first.err)
+		}
+		mu.Lock()
+		gotRefreshed := maps.Clone(refreshed)
+		mu.Unlock()
+		if !maps.Equal(gotRefreshed, map[string]int{"acct1": 1}) {
+			t.Fatalf("refreshed = %v, want only acct1", gotRefreshed)
+		}
+		if acct0.Status().Procs != 0 {
+			t.Fatalf("dedicated acct0 was touched by default key: procs=%d", acct0.Status().Procs)
+		}
+		if rec := h.records.all(t, 1)[0]; rec.Account != "acct1" {
+			t.Fatalf("pub routed to %s, want acct1", rec.Account)
+		}
+
+		// Once acct0 reports its catalog, admin Models() exposes its unique model,
+		// while ModelsFor(pubKey) hides it and requests to it return ErrUnknownModel.
+		acct0.SetModels(catalogs["acct0"])
+		var adminModels, pubModels, vipModels []string
+		for _, m := range h.gw.Models() {
+			adminModels = append(adminModels, m.ID)
+		}
+		for _, m := range h.gw.ModelsFor(pubKey) {
+			pubModels = append(pubModels, m.ID)
+		}
+		vipOnly := conv.Caller{KeyHash: "hash-vip", Name: "vip", Accounts: []string{"acct0"}}
+		for _, m := range h.gw.ModelsFor(vipOnly) {
+			vipModels = append(vipModels, m.ID)
+		}
+		if !slices.Contains(adminModels, "claude-opus-5-5") {
+			t.Fatalf("admin Models() = %v, want claude-opus-5-5 from dedicated account", adminModels)
+		}
+		if slices.Contains(pubModels, "claude-opus-5-5") {
+			t.Fatalf("ModelsFor(pub) = %v, must exclude dedicated-only claude-opus-5-5", pubModels)
+		}
+		if !slices.Contains(vipModels, "claude-opus-5-5") {
+			t.Fatalf("ModelsFor(vip) = %v, want claude-opus-5-5", vipModels)
+		}
+		if bad := h.completeAs(ctx, pubKey, conv.Request{Model: "claude-opus-5-5", Messages: []conv.Message{user("c")}}); bad.err == nil || bad.err.Kind != conv.ErrUnknownModel {
+			t.Fatalf("pub claude = %+v, want ErrUnknownModel", bad)
+		}
+
+		// Key explicitly allowing [acct0, acct1] honors priority (acct0 first),
+		// and falls back to acct1 when acct0 is paused.
+		vipWithFallback := conv.Caller{KeyHash: "hash-vip-fb", Name: "vip-fb", Accounts: []string{"acct0", "acct1"}}
+		onDed := h.completeAs(ctx, vipWithFallback, conv.Request{Model: "gemini-3.8-flash", Messages: []conv.Message{user("vip-1")}})
+		if onDed.err != nil {
+			t.Fatalf("vip-fb on dedicated = %+v", onDed.err)
+		}
+		if rec := h.records.all(t, 3)[2]; rec.Account != "acct0" {
+			t.Fatalf("vip-fb routed to %s, want higher-priority dedicated acct0", rec.Account)
+		}
+
+		// Pausing dedicated acct0 still blocks pinned keys and falls back to acct1 when allowed.
+		acct0.SetPaused(true)
+		if pausedErr := h.completeAs(ctx, vipOnly, conv.Request{Model: "claude-opus-5-5", Messages: []conv.Message{user("paused")}}); pausedErr.err == nil || pausedErr.err.Kind != conv.ErrUnknownModel {
+			t.Fatalf("paused dedicated acct0 for vipOnly = %+v, want ErrUnknownModel", pausedErr)
+		}
+		fb := h.completeAs(ctx, vipWithFallback, conv.Request{Model: "gemini-3.8-flash", Messages: []conv.Message{user("vip-2")}})
+		if fb.err != nil {
+			t.Fatalf("vip-fb fallback = %+v", fb.err)
+		}
+		if rec := h.records.all(t, 5)[4]; rec.Account != "acct1" {
+			t.Fatalf("vip-fb fallback routed to %s, want acct1", rec.Account)
+		}
+	})
+
+	t.Run("turning_dedicated_moves_default_conversation_and_does_not_mask_exhaustion", func(t *testing.T) {
+		h := newHarness(t, 2, map[int][]string{
+			1: {"FAKE_AGY_QUOTA=1"}, // acct1 hits long quota cooldown on first prompt
+		})
+		acct0, acct1 := h.p.Account("acct0"), h.p.Account("acct1")
+		acct0.SetRouting(10, false, nil)
+		acct1.SetRouting(0, false, nil)
+
+		// Establish a warm conversation on acct0 for an unrestricted key.
+		pubKey := conv.Caller{KeyHash: "hash-pub", Name: "pub"}
+		first := h.completeAs(ctx, pubKey, conv.Request{Model: "gemini-3.8-flash", Messages: []conv.Message{user("turn1")}})
+		if first.err != nil {
+			t.Fatalf("first = %+v", first.err)
+		}
+		if rec := h.records.all(t, 1)[0]; rec.Account != "acct0" {
+			t.Fatalf("first routed to %s, want acct0", rec.Account)
+		}
+
+		// Mark acct0 dedicated: the next turn of pubKey leaves acct0 (does not warm it)
+		// and replays on acct1; when acct1 hits long quota cooldown, healthy dedicated
+		// acct0 must NOT count as another available account, so pubKey gets 403 (not retryable 429).
+		acct0.SetRouting(10, true, nil)
+		next := h.completeAs(ctx, pubKey, conv.Request{
+			Model: "gemini-3.8-flash",
+			Messages: []conv.Message{
+				user("turn1"),
+				{Role: conv.RoleAssistant, Text: first.text, Anchors: []string{first.anchor}},
+				user("turn2"),
+			},
+		})
+		if next.err == nil || next.err.Kind != conv.ErrQuota || next.err.HTTPStatus != http.StatusForbidden {
+			t.Fatalf("turn2 after acct0 became dedicated and acct1 exhausted = %+v, want non-retryable 403 quota", next.err)
+		}
+		recs := h.records.all(t, 2)
+		if recs[1].Account != "acct1" || recs[1].Mode != ModeReplay {
+			t.Fatalf("turn2 record = %s %s, want acct1 replay", recs[1].Account, recs[1].Mode)
 		}
 	})
 }

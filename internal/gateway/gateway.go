@@ -639,8 +639,12 @@ type run struct {
 
 func (r *run) choice() string { return r.req.Model + "\x00" + r.req.Effort }
 
-func (r *run) allowsAccount(id string) bool {
-	return len(r.accounts) == 0 || slices.Contains(r.accounts, id)
+func (g *Gateway) allowsAccount(r *run, id string) bool {
+	if len(r.accounts) > 0 {
+		return slices.Contains(r.accounts, id)
+	}
+	account := g.pool.Account(id)
+	return account == nil || !account.Dedicated()
 }
 
 // attemptFailure ends the request's attempt. retry means the account's

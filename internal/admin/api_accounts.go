@@ -34,6 +34,7 @@ type accountView struct {
 	Paused        bool                     `json:"paused"`
 	PauseReason   string                   `json:"pause_reason"`
 	Priority      int                      `json:"priority"`
+	Dedicated     bool                     `json:"dedicated"`
 	AllowedModels []string                 `json:"allowed_models"`
 	Disabled      string                   `json:"disabled"`
 	AuthRecheck   string                   `json:"auth_recheck"`
@@ -170,7 +171,7 @@ func (h *Handler) listAccounts(w http.ResponseWriter, r *http.Request) {
 			allowed = []string{}
 		}
 		v := accountView{
-			ID: st.ID, Name: st.Name, Paused: st.Paused, PauseReason: st.PauseReason, Priority: account.Priority(), AllowedModels: allowed,
+			ID: st.ID, Name: st.Name, Paused: st.Paused, PauseReason: st.PauseReason, Priority: account.Priority(), Dedicated: account.Dedicated(), AllowedModels: allowed,
 			Disabled: st.Disabled, AuthRecheck: st.AuthRecheck, Blocked: st.Blocked, Verify: st.Verify, VerifyURL: st.VerifyURL, Cooldowns: st.Cooldowns,
 			Turns: st.Turns, Procs: st.Procs, Login: h.control.LoginPending(st.ID), EnvNames: []string{},
 		}
@@ -291,12 +292,13 @@ func (h *Handler) setAccountRouting(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
 		Priority      int      `json:"priority"`
+		Dedicated     bool     `json:"dedicated"`
 		AllowedModels []string `json:"allowed_models"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if err := h.control.SetAccountRouting(r.Context(), id, req.Priority, req.AllowedModels); err != nil {
+	if err := h.control.SetAccountRouting(r.Context(), id, req.Priority, req.Dedicated, req.AllowedModels); err != nil {
 		h.fail(w, "set account routing", err)
 		return
 	}
@@ -304,7 +306,11 @@ func (h *Handler) setAccountRouting(w http.ResponseWriter, r *http.Request) {
 	if account := h.pool.Account(id); account != nil && len(account.AllowedModels()) > 0 {
 		models = strings.Join(account.AllowedModels(), ", ")
 	}
-	h.audit(r, "account_routing_set", fmt.Sprintf("%s → priority %d, models %s", h.accountName(id), req.Priority, models))
+	detail := fmt.Sprintf("%s → priority %d, models %s", h.accountName(id), req.Priority, models)
+	if req.Dedicated {
+		detail = fmt.Sprintf("%s → priority %d, dedicated, models %s", h.accountName(id), req.Priority, models)
+	}
+	h.audit(r, "account_routing_set", detail)
 	writeJSON(w, http.StatusOK, map[string]any{})
 }
 

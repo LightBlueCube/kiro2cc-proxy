@@ -288,7 +288,7 @@ func TestWarmupPassEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Restrict routing to gemini only; warmup must still warm claude-gpt too.
-	if err := e.ctl.SetAccountRouting(ctx, acct.ID(), 0, []string{"gemini-3.8-flash"}); err != nil {
+	if err := e.ctl.SetAccountRouting(ctx, acct.ID(), 0, false, []string{"gemini-3.8-flash"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -551,6 +551,46 @@ func TestWarmupDebounceSkipsPausedUncheckedAndOutOfRotationAccounts(t *testing.T
 	}
 	for _, r := range reqs {
 		if r.Account != pausedInWindow.ID() {
+			t.Errorf("warmed unexpected account %s (%s)", r.AccountName, r.Account)
+		}
+	}
+}
+
+func TestWarmupIncludesDedicatedAccount(t *testing.T) {
+	e := newWarmupEnv(t)
+	ctx := context.Background()
+
+	acct, err := e.ctl.AddAccount(ctx, "vip", []string{
+		agytest.EnvRun + "=1",
+		"FAKE_AGY_QUOTA_RESET_HOURS=168",
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ctl.SetAccountRouting(ctx, acct.ID(), 5, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ctl.RefreshAccount(ctx, acct.ID()); err != nil {
+		t.Fatal(err)
+	}
+	s := e.ctl.Settings()
+	s.WarmupFullPools = true
+	if err := e.ctl.UpdateSettings(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+
+	due := e.ctl.warmupPass(ctx, time.Now())
+	e.ctl.warmupPass(ctx, due)
+
+	reqs, err := e.st.Requests(ctx, store.RequestFilter{KeyHash: store.SystemKeyWarmup}, 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reqs) != 2 {
+		t.Fatalf("warmup requests on dedicated account = %d (%+v), want 2", len(reqs), reqs)
+	}
+	for _, r := range reqs {
+		if r.Account != acct.ID() {
 			t.Errorf("warmed unexpected account %s (%s)", r.AccountName, r.Account)
 		}
 	}

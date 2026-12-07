@@ -56,6 +56,7 @@ var migrations = []string{
 		paused       INTEGER NOT NULL DEFAULT 0,
 		pause_reason TEXT NOT NULL DEFAULT '',
 		priority     INTEGER NOT NULL DEFAULT 0,
+		dedicated    INTEGER NOT NULL DEFAULT 0,
 		models       TEXT NOT NULL DEFAULT '[]',
 		created_at   INTEGER NOT NULL DEFAULT 0
 	);

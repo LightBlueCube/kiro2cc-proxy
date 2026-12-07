@@ -27,6 +27,9 @@ type Account struct {
 	// Priority orders accounts in rotation; higher values take requests
 	// first.
 	Priority int
+	// Dedicated excludes the account from default routing; only API keys
+	// that explicitly allow its ID can route to it.
+	Dedicated bool
 	// Models limits the account to these client model names; empty allows
 	// all models the account offers.
 	Models    []string
@@ -34,7 +37,7 @@ type Account struct {
 }
 
 func (s *Store) Accounts(ctx context.Context) ([]Account, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, env, proxy, paused, pause_reason, priority, models, created_at FROM accounts ORDER BY name, id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, env, proxy, paused, pause_reason, priority, dedicated, models, created_at FROM accounts ORDER BY name, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +47,7 @@ func (s *Store) Accounts(ctx context.Context) ([]Account, error) {
 		var a Account
 		var env, models string
 		var created int64
-		if err := rows.Scan(&a.ID, &a.Name, &env, &a.Proxy, &a.Paused, &a.PauseReason, &a.Priority, &models, &created); err != nil {
+		if err := rows.Scan(&a.ID, &a.Name, &env, &a.Proxy, &a.Paused, &a.PauseReason, &a.Priority, &a.Dedicated, &models, &created); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(env), &a.Env); err != nil {
@@ -71,8 +74,8 @@ func (s *Store) AddAccount(ctx context.Context, a Account) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO accounts (id, name, env, proxy, paused, pause_reason, priority, models, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		a.ID, a.Name, string(env), a.Proxy, a.Paused, a.PauseReason, a.Priority, string(models), a.CreatedAt.Unix())
+	_, err = s.db.ExecContext(ctx, `INSERT INTO accounts (id, name, env, proxy, paused, pause_reason, priority, dedicated, models, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.ID, a.Name, string(env), a.Proxy, a.Paused, a.PauseReason, a.Priority, a.Dedicated, string(models), a.CreatedAt.Unix())
 	return uniqueErr(err)
 }
 
@@ -102,12 +105,12 @@ func (s *Store) SetAccountProxy(ctx context.Context, id, proxy string) error {
 	return affected(s.db.ExecContext(ctx, `UPDATE accounts SET proxy = ? WHERE id = ?`, proxy, id))
 }
 
-func (s *Store) SetAccountRouting(ctx context.Context, id string, priority int, models []string) error {
+func (s *Store) SetAccountRouting(ctx context.Context, id string, priority int, dedicated bool, models []string) error {
 	encoded, err := json.Marshal(nonNil(models))
 	if err != nil {
 		return err
 	}
-	return affected(s.db.ExecContext(ctx, `UPDATE accounts SET priority = ?, models = ? WHERE id = ?`, priority, string(encoded), id))
+	return affected(s.db.ExecContext(ctx, `UPDATE accounts SET priority = ?, dedicated = ?, models = ? WHERE id = ?`, priority, dedicated, string(encoded), id))
 }
 
 func (s *Store) SetAccountPaused(ctx context.Context, id string, paused bool, reason string) error {

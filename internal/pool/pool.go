@@ -117,6 +117,9 @@ type Account struct {
 	// priority orders accounts in rotation; higher values take requests
 	// first.
 	priority int
+	// dedicated excludes the account from default routing; only API keys
+	// that explicitly allow its ID can route to it.
+	dedicated bool
 	// allowedModels limits the account to these public model ids; empty
 	// allows all models the account offers.
 	allowedModels []string
@@ -1074,12 +1077,14 @@ func (a *Account) Models() []agy.ModelInfo {
 	return slices.Clone(a.models)
 }
 
-// SetRouting sets the account's routing priority and the public model ids
-// it may serve (empty allows all models it offers).
-func (a *Account) SetRouting(priority int, models []string) {
+// SetRouting sets the account's routing priority, whether it is dedicated
+// (excluded from default routing unless a key explicitly allows it), and the
+// public model ids it may serve (empty allows all models it offers).
+func (a *Account) SetRouting(priority int, dedicated bool, models []string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.priority = priority
+	a.dedicated = dedicated
 	a.allowedModels = slices.Clone(models)
 }
 
@@ -1087,6 +1092,14 @@ func (a *Account) Priority() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.priority
+}
+
+// Dedicated reports whether the account is excluded from default routing and
+// only reachable by API keys that explicitly allow its ID.
+func (a *Account) Dedicated() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.dedicated
 }
 
 // AllowedModels returns the public model ids the account is limited to;

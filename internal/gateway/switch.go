@@ -110,9 +110,10 @@ func (c *conversations) clear(keys []string) {
 func (g *Gateway) conversationKeys(r *run) []string {
 	prefix := r.user + "\x00" + r.choice() + "\x00"
 	var keys []string
-	snap, ok := g.anchoredSnapshot(r.t, r.allowsAccount)
+	allow := func(id string) bool { return g.allowsAccount(r, id) }
+	snap, ok := g.anchoredSnapshot(r.t, allow)
 	if !ok {
-		snap, ok = g.snaps.lookup(r.user, r.t, r.allowsAccount)
+		snap, ok = g.snaps.lookup(r.user, r.t, allow)
 	}
 	if ok {
 		keys = append(keys, prefix+"session\x00"+sessionRef(snap.Account, snap.SessionID))
@@ -127,7 +128,7 @@ func (g *Gateway) conversationKeys(r *run) []string {
 // its session and reasoning there.
 func (g *Gateway) applyConversation(r *run, keys []string) {
 	state, ok := g.conversations.get(keys)
-	if !ok || !r.allowsAccount(state.account) {
+	if !ok || !g.allowsAccount(r, state.account) {
 		return
 	}
 	if state.switchDue() && g.hasOtherAccount(r, state.account) {

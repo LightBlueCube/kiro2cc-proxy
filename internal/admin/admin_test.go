@@ -791,20 +791,38 @@ func TestAccountProxy(t *testing.T) {
 		t.Fatalf("unknown account = %d", r.status)
 	}
 
-	// Routing priority and allowed models persist and apply to the pool.
+	// Routing priority, dedicated flag, and allowed models persist and apply to the pool.
 	if r := c.do("PUT", "/admin/api/accounts/"+id+"/routing", map[string]any{
 		"priority":       7,
+		"dedicated":      true,
 		"allowed_models": []string{" gemini-3.8-flash ", "gemini-3.8-flash", ""},
 	}, nil); r.status != http.StatusOK {
 		t.Fatalf("set routing = %d %s", r.status, r.raw)
 	}
 	var accounts []accountView
 	json.Unmarshal([]byte(c.do("GET", "/admin/api/accounts", nil, nil).raw), &accounts)
-	if accounts[0].Priority != 7 || !slices.Equal(accounts[0].AllowedModels, []string{"gemini-3.8-flash"}) {
+	if accounts[0].Priority != 7 || !accounts[0].Dedicated || !slices.Equal(accounts[0].AllowedModels, []string{"gemini-3.8-flash"}) {
 		t.Fatalf("account routing = %+v", accounts[0])
 	}
-	if records, _ := e.ctl.AccountRecords(context.Background()); records[id].Priority != 7 || !slices.Equal(records[id].Models, []string{"gemini-3.8-flash"}) {
+	var keysPayload keysView
+	json.Unmarshal([]byte(c.do("GET", "/admin/api/keys", nil, nil).raw), &keysPayload)
+	if len(keysPayload.Accounts) != 1 || !keysPayload.Accounts[0].Dedicated {
+		t.Fatalf("keys accounts view = %+v, want dedicated=true", keysPayload.Accounts)
+	}
+	if records, _ := e.ctl.AccountRecords(context.Background()); records[id].Priority != 7 || !records[id].Dedicated || !slices.Equal(records[id].Models, []string{"gemini-3.8-flash"}) {
 		t.Fatalf("stored routing = %+v", records[id])
+	}
+	if r := c.do("PUT", "/admin/api/accounts/"+id+"/routing", map[string]any{
+		"priority":       7,
+		"dedicated":      false,
+		"allowed_models": []string{"gemini-3.8-flash"},
+	}, nil); r.status != http.StatusOK {
+		t.Fatalf("clear dedicated routing = %d %s", r.status, r.raw)
+	}
+	accounts = nil
+	json.Unmarshal([]byte(c.do("GET", "/admin/api/accounts", nil, nil).raw), &accounts)
+	if accounts[0].Dedicated {
+		t.Fatalf("dedicated was not cleared: %+v", accounts[0])
 	}
 	if r := c.do("PUT", "/admin/api/accounts/nobody/routing", map[string]any{"priority": 1}, nil); r.status != http.StatusNotFound {
 		t.Fatalf("unknown account routing = %d", r.status)

@@ -43,8 +43,9 @@ var fallbackModels = []modelEntry{
 	{id: "gpt-oss-120b", name: "GPT-OSS 120B", efforts: []string{"medium"}},
 }
 
-// Models lists what the accounts offer.
-func (g *Gateway) Models() []conv.ModelInfo { return modelInfos(g.offeredFor(nil)) }
+// Models lists what all in-rotation accounts offer (including dedicated ones),
+// for admin configuration pickers.
+func (g *Gateway) Models() []conv.ModelInfo { return modelInfos(g.offeredFrom(g.pool.Accounts())) }
 
 // ModelsFor lists the models caller may use across its allowed accounts.
 func (g *Gateway) ModelsFor(caller conv.Caller) []conv.ModelInfo {
@@ -57,13 +58,20 @@ func (g *Gateway) ModelsFor(caller conv.Caller) []conv.ModelInfo {
 	return out
 }
 
-// accountsFor returns the pool accounts allowed by allowed (all when empty).
+// accountsFor returns the pool accounts available for allowed: the explicitly
+// listed IDs when non-empty, or every non-dedicated account in default routing
+// when empty.
 func (g *Gateway) accountsFor(allowed []string) []*pool.Account {
 	accounts := g.pool.Accounts()
-	if len(allowed) == 0 {
-		return accounts
-	}
 	var out []*pool.Account
+	if len(allowed) == 0 {
+		for _, a := range accounts {
+			if !a.Dedicated() {
+				out = append(out, a)
+			}
+		}
+		return out
+	}
 	for _, a := range accounts {
 		if slices.Contains(allowed, a.ID()) {
 			out = append(out, a)
@@ -77,9 +85,13 @@ func (g *Gateway) accountsFor(allowed []string) []*pool.Account {
 // the model; an in-rotation account without a report falls back to the merged
 // catalog plus fallbackModels, filtered by what it allows.
 func (g *Gateway) offeredFor(allowedAccounts []string) []modelEntry {
+	return g.offeredFrom(g.accountsFor(allowedAccounts))
+}
+
+func (g *Gateway) offeredFrom(accounts []*pool.Account) []modelEntry {
 	var catalog, allowed []modelEntry
 	var unreported []*pool.Account
-	for _, account := range g.accountsFor(allowedAccounts) {
+	for _, account := range accounts {
 		if !account.InRotation() {
 			continue
 		}

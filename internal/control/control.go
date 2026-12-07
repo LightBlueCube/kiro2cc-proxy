@@ -374,7 +374,7 @@ func New(ctx context.Context, cfg Config) (*Control, error) {
 		} else {
 			account.SetPaused(a.Paused)
 		}
-		account.SetRouting(a.Priority, a.Models)
+		account.SetRouting(a.Priority, a.Dedicated, a.Models)
 	}
 	if cfg.Gateway != nil {
 		if err := cfg.Gateway.MigrateAccountIDs(nameToID); err != nil {
@@ -794,18 +794,19 @@ func (c *Control) SetAccountPaused(ctx context.Context, id string, paused bool) 
 	return nil
 }
 
-// SetAccountRouting changes the account's routing priority and the
+// SetAccountRouting changes the account's routing priority, dedicated mode
+// (excluded from default routing unless a key explicitly allows it), and the
 // models it may serve (empty allows all models it offers).
-func (c *Control) SetAccountRouting(ctx context.Context, id string, priority int, models []string) error {
+func (c *Control) SetAccountRouting(ctx context.Context, id string, priority int, dedicated bool, models []string) error {
 	account := c.cfg.Pool.Account(id)
 	if account == nil {
 		return store.ErrNotFound
 	}
 	models = cleanStrings(models)
-	if err := c.cfg.Store.SetAccountRouting(ctx, id, priority, models); err != nil {
+	if err := c.cfg.Store.SetAccountRouting(ctx, id, priority, dedicated, models); err != nil {
 		return err
 	}
-	account.SetRouting(priority, models)
+	account.SetRouting(priority, dedicated, models)
 	return nil
 }
 

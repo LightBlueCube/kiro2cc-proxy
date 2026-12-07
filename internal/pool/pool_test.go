@@ -103,8 +103,19 @@ func TestPriorityAndAllowedModels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	high.SetRouting(10, []string{"gemini-3.8-flash"})
-	low.SetRouting(-1, nil)
+	high.SetRouting(10, false, []string{"gemini-3.8-flash"})
+	low.SetRouting(-1, true, nil)
+
+	if high.Dedicated() || !low.Dedicated() {
+		t.Fatalf("dedicated: high=%v low=%v, want false/true", high.Dedicated(), low.Dedicated())
+	}
+	if !low.InRotation() {
+		t.Fatal("dedicated account must remain in rotation")
+	}
+	low.SetRouting(-1, false, nil)
+	if low.Dedicated() {
+		t.Fatal("dedicated flag was not cleared")
+	}
 
 	if !high.AllowsModel("gemini-3.8-flash") || high.AllowsModel("claude-opus-5-5") {
 		t.Fatalf("high allowed = %v", high.AllowedModels())

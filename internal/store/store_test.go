@@ -221,18 +221,25 @@ func TestAccountRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	accounts, err := st.Accounts(ctx)
-	if err != nil || len(accounts) != 1 || accounts[0].ID == "" || accounts[0].Priority != 0 || len(accounts[0].Models) != 0 {
+	if err != nil || len(accounts) != 1 || accounts[0].ID == "" || accounts[0].Priority != 0 || accounts[0].Dedicated || len(accounts[0].Models) != 0 {
 		t.Fatalf("initial account = %+v, %v", accounts, err)
 	}
 	id := accounts[0].ID
-	if err := st.SetAccountRouting(ctx, id, 3, []string{"gemini-3.8-flash"}); err != nil {
+	if err := st.SetAccountRouting(ctx, id, 3, true, []string{"gemini-3.8-flash"}); err != nil {
 		t.Fatal(err)
 	}
 	accounts, err = st.Accounts(ctx)
-	if err != nil || accounts[0].Priority != 3 || !reflect.DeepEqual(accounts[0].Models, []string{"gemini-3.8-flash"}) {
+	if err != nil || accounts[0].Priority != 3 || !accounts[0].Dedicated || !reflect.DeepEqual(accounts[0].Models, []string{"gemini-3.8-flash"}) {
 		t.Fatalf("updated account = %+v, %v", accounts, err)
 	}
-	if err := st.SetAccountRouting(ctx, "nobody", 1, nil); !errors.Is(err, ErrNotFound) {
+	if err := st.SetAccountRouting(ctx, id, 3, false, []string{"gemini-3.8-flash"}); err != nil {
+		t.Fatal(err)
+	}
+	accounts, err = st.Accounts(ctx)
+	if err != nil || accounts[0].Dedicated {
+		t.Fatalf("cleared dedicated account = %+v, %v", accounts, err)
+	}
+	if err := st.SetAccountRouting(ctx, "nobody", 1, false, nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown account = %v", err)
 	}
 
@@ -506,7 +513,7 @@ func TestOpenInitializesMissingColumnsAndTables(t *testing.T) {
 	ctx := context.Background()
 
 	accounts, err := st.Accounts(ctx)
-	if err != nil || len(accounts) != 1 || accounts[0].ID == "" || accounts[0].Name != "main" || accounts[0].Priority != 0 || len(accounts[0].Models) != 0 || len(accounts[0].Env) != 0 {
+	if err != nil || len(accounts) != 1 || accounts[0].ID == "" || accounts[0].Name != "main" || accounts[0].Priority != 0 || accounts[0].Dedicated || len(accounts[0].Models) != 0 || len(accounts[0].Env) != 0 {
 		t.Fatalf("accounts after upgrade = %+v, %v", accounts, err)
 	}
 	keys, err := st.Keys(ctx)

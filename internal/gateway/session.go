@@ -44,9 +44,10 @@ func (g *Gateway) start(ctx context.Context, r *run) (*activeTurn, *attemptFailu
 		if ctx.Err() != nil {
 			return nil, cancelledFailure()
 		}
-		snap, ok := g.anchoredSnapshot(r.t, r.allowsAccount)
+		allow := func(id string) bool { return g.allowsAccount(r, id) }
+		snap, ok := g.anchoredSnapshot(r.t, allow)
 		if !ok {
-			snap, ok = g.snaps.lookup(r.user, r.t, r.allowsAccount)
+			snap, ok = g.snaps.lookup(r.user, r.t, allow)
 		}
 		if !ok {
 			return g.startFresh(ctx, r, ReplayNoSnapshot)
@@ -430,7 +431,7 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 			return nil, cancelledFailure()
 		}
 		for _, a := range g.pool.Accounts() {
-			if !r.allowsAccount(a.ID()) {
+			if !g.allowsAccount(r, a.ID()) {
 				r.exclude[a.ID()] = true
 				continue
 			}
@@ -493,6 +494,14 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 				lacking = append(lacking, account.Name())
 				continue
 			}
+			if !g.allowsAccount(r, account.ID()) {
+				g.releaseClaim(at)
+				if r.pin != "" {
+					return nil, g.accountFailure(r.pin, newAccountError("the account holding this conversation is unavailable", true, fmt.Errorf("account %s is not allowed for this key", account.ID())))
+				}
+				r.exclude[account.ID()] = true
+				continue
+			}
 			if err := account.Available(r.group); err != nil {
 				g.releaseClaim(at)
 				if r.pin != "" {
@@ -528,7 +537,7 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 // checkAccount verifies that accountID exists, offers r's model, and can serve
 // r.group right now.
 func (g *Gateway) checkAccount(accountID string, r *run) (*pool.Account, string, string, *accountError) {
-	if !r.allowsAccount(accountID) {
+	if !g.allowsAccount(r, accountID) {
 		return nil, "", "", newAccountError("the account holding this conversation is unavailable", true, fmt.Errorf("account %s is not allowed for this key", accountID))
 	}
 	account := g.pool.Account(accountID)
@@ -606,13 +615,13 @@ func (g *Gateway) tryPickAccount(r *run) (*pool.Account, error) {
 		}
 		idle[id] = cur
 	}
-	exclude := r.exclude
-	if r.pin != "" || len(r.accounts) > 0 {
-		exclude = maps.Clone(r.exclude)
-		for _, account := range g.pool.Accounts() {
-			if !r.allowsAccount(account.ID()) || (r.pin != "" && account.ID() != r.pin) {
-				exclude[account.ID()] = true
-			}
+	exclude := maps.Clone(r.exclude)
+	if exclude == nil {
+		exclude = map[string]bool{}
+	}
+	for _, account := range g.pool.Accounts() {
+		if !g.allowsAccount(r, account.ID()) || (r.pin != "" && account.ID() != r.pin) {
+			exclude[account.ID()] = true
 		}
 	}
 	return g.pool.Pick(sessionAffinity(r.user, r.t), r.group, exclude, idle)
@@ -786,7 +795,7 @@ func (g *Gateway) pickParkedForAccount(r *run) *activeTurn {
 	}
 	eligible := map[string]int{} // accountID → priority
 	for _, a := range g.pool.Accounts() {
-		if !r.allowsAccount(a.ID()) || r.exclude[a.ID()] || (r.pin != "" && a.ID() != r.pin) {
+		if !g.allowsAccount(r, a.ID()) || r.exclude[a.ID()] || (r.pin != "" && a.ID() != r.pin) {
 			continue
 		}
 		if a.Available(r.group) == nil {

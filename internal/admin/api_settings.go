@@ -137,8 +137,9 @@ func keyTotalsByHash(totals []store.KeyTotal) map[string]keyTotalsView {
 }
 
 type keyAccountView struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Dedicated bool   `json:"dedicated"`
 }
 
 type keysView struct {
@@ -233,7 +234,7 @@ func (h *Handler) listKeys(w http.ResponseWriter, r *http.Request) {
 	quotaByHash := keyQuotasByHash(quotas)
 	accounts := []keyAccountView{}
 	for _, a := range h.pool.Accounts() {
-		accounts = append(accounts, keyAccountView{ID: a.ID(), Name: a.Name()})
+		accounts = append(accounts, keyAccountView{ID: a.ID(), Name: a.Name(), Dedicated: a.Dedicated()})
 	}
 	out := keysView{Keys: []keyView{}, Groups: usage.Groups, Accounts: accounts}
 	for _, k := range keys {
