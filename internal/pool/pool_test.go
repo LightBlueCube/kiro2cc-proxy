@@ -383,3 +383,37 @@ func TestAuthRecheckLifecycle(t *testing.T) {
 		t.Fatalf("ClearAuthRecheck failed: inRotation=%v status=%+v", a.InRotation(), a.Status())
 	}
 }
+
+func TestTryAcquireSlotBypassesUnavailableStates(t *testing.T) {
+	p, err := New(Config{TurnsPerAccount: 1, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := p.Add(AccountConfig{Name: "a", Home: filepath.Join(t.TempDir(), "a")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.PauseWithReason("TOS_VIOLATION")
+	a.Disable(errors.New("sign-in"))
+	a.SetBlocked(errors.New("no route"))
+	a.SetVerification(true, "https://accounts.google.com/v")
+	a.Cool(GroupGemini, time.Now().Add(time.Hour))
+
+	if err := a.TryAcquire(GroupGemini); err == nil {
+		t.Fatal("TryAcquire succeeded on unavailable account")
+	}
+	if err := a.TryAcquireSlot(); err != nil {
+		t.Fatalf("TryAcquireSlot failed on unavailable account: %v", err)
+	}
+	if err := a.TryAcquireSlot(); !errors.Is(err, ErrSlotBusy) {
+		t.Fatalf("second TryAcquireSlot err = %v, want ErrSlotBusy", err)
+	}
+	a.Release()
+
+	if err := p.Remove(a.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.TryAcquireSlot(); err == nil {
+		t.Fatal("TryAcquireSlot succeeded on removed account")
+	}
+}

@@ -33,6 +33,18 @@ type SystemCall struct {
 	Slug    string
 	Effort  string
 	Group   string
+	// Resolve picks or validates Model/Slug/Effort/Group against the account's
+	// freshly reported catalog once session/new returns it (used when Probe
+	// runs before the account has ever reported its catalog).
+	Resolve func([]conv.ModelInfo) (SystemCall, error)
+}
+
+// ProbeResult is the outcome of a gateway Probe call.
+type ProbeResult struct {
+	Model  string
+	Slug   string
+	Effort string
+	Reply  string
 }
 
 // Warmup sends a minimal prompt on account using req.Slug to start the reset
@@ -40,18 +52,20 @@ type SystemCall struct {
 // closes and removes the throwaway session immediately after. It returns
 // ErrSlotsBusy without recording a call if all worker slots are occupied.
 func (g *Gateway) Warmup(ctx context.Context, account *pool.Account, req SystemCall) error {
-	_, err := g.runSystemCall(ctx, account, req)
+	_, err := g.runSystemCall(ctx, account, req, true)
 	return err
 }
 
-// Probe makes the same call as Warmup and returns the model's reply.
-func (g *Gateway) Probe(ctx context.Context, account *pool.Account, req SystemCall) (string, error) {
-	return g.runSystemCall(ctx, account, req)
+// Probe makes the same call as Warmup, bypassing rotation and cooldown checks
+// so an administrator can test a paused, disabled, or cooling-down account
+// directly, and returns the resolved target and model reply.
+func (g *Gateway) Probe(ctx context.Context, account *pool.Account, req SystemCall) (ProbeResult, error) {
+	return g.runSystemCall(ctx, account, req, false)
 }
 
-func (g *Gateway) runSystemCall(ctx context.Context, account *pool.Account, req SystemCall) (string, error) {
-	if err := g.tryAcquireWarmupSlot(account, req); err != nil {
-		return "", err
+func (g *Gateway) runSystemCall(ctx context.Context, account *pool.Account, req SystemCall, requireAvailable bool) (ProbeResult, error) {
+	if err := g.tryAcquireWarmupSlot(account, req, requireAvailable); err != nil {
+		return ProbeResult{}, err
 	}
 
 	rec := Record{
@@ -71,7 +85,7 @@ func (g *Gateway) runSystemCall(ctx context.Context, account *pool.Account, req 
 	if err != nil {
 		g.releaseWarmupSlot(account, req.KeyHash)
 		g.recordWarmup(rec, time.Time{}, nil, "", warmupContextOrUpstreamErr(ctx, err))
-		return "", err
+		return ProbeResult{}, err
 	}
 
 	sessionID, models, err := proc.NewSession(ctx, agy.SessionSpec{Cwd: account.Workspace()})
@@ -79,15 +93,28 @@ func (g *Gateway) runSystemCall(ctx context.Context, account *pool.Account, req 
 		g.releaseWarmupSlot(account, req.KeyHash)
 		g.handleAuthError(account, err)
 		g.recordWarmup(rec, time.Time{}, nil, "", warmupContextOrUpstreamErr(ctx, err))
-		return "", err
+		return ProbeResult{}, err
 	}
 	if models != nil {
 		account.SetModels(models)
 	}
-	if err := account.Available(req.Group); err != nil {
+	if !requireAvailable {
+		account.ClearAuthRecheck(0)
+		account.Enable()
+	} else if err := account.Available(req.Group); err != nil {
 		g.cleanupWarmupSession(account, proc, sessionID)
 		g.releaseWarmupSlot(account, req.KeyHash)
-		return "", err
+		return ProbeResult{}, err
+	}
+	if req.Resolve != nil {
+		resolved, err := req.Resolve(g.AccountModels(account.ID()))
+		if err != nil {
+			g.cleanupWarmupSession(account, proc, sessionID)
+			g.releaseWarmupSlot(account, req.KeyHash)
+			return ProbeResult{}, err
+		}
+		req.Model, req.Slug, req.Effort, req.Group = resolved.Model, resolved.Slug, resolved.Effort, resolved.Group
+		rec.Model, rec.Slug, rec.Effort, rec.QuotaGroup = req.Model, req.Slug, req.Effort, req.Group
 	}
 	rec.SessionID = sessionID
 
@@ -188,14 +215,19 @@ func (g *Gateway) runSystemCall(ctx context.Context, account *pool.Account, req 
 	g.recordWarmup(rec, firstOutput, usage, finish, convErr)
 	if convErr != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return ProbeResult{}, ctx.Err()
 		}
-		return "", errors.New(convErr.Message)
+		return ProbeResult{}, errors.New(convErr.Message)
 	}
-	return reply.String(), nil
+	return ProbeResult{
+		Model:  req.Model,
+		Slug:   req.Slug,
+		Effort: req.Effort,
+		Reply:  reply.String(),
+	}, nil
 }
 
-func (g *Gateway) tryAcquireWarmupSlot(account *pool.Account, req SystemCall) error {
+func (g *Gateway) tryAcquireWarmupSlot(account *pool.Account, req SystemCall, requireAvailable bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	var idleTotal, accountIdle int
@@ -218,7 +250,13 @@ func (g *Gateway) tryAcquireWarmupSlot(account *pool.Account, req SystemCall) er
 	if account.Turns()+accountIdle >= g.pool.TurnsPerAccount() {
 		return ErrSlotsBusy
 	}
-	if err := account.TryAcquire(req.Group); err != nil {
+	var err error
+	if requireAvailable {
+		err = account.TryAcquire(req.Group)
+	} else {
+		err = account.TryAcquireSlot()
+	}
+	if err != nil {
 		if errors.Is(err, pool.ErrSlotBusy) {
 			return ErrSlotsBusy
 		}

@@ -63,7 +63,7 @@ func TestProbeReturnsReplyAndRecordsUnderCallerKey(t *testing.T) {
 	h := newHarness(t, 1, nil)
 	account := h.p.Account("acct0")
 
-	reply, err := h.gw.Probe(context.Background(), account, SystemCall{
+	probed, err := h.gw.Probe(context.Background(), account, SystemCall{
 		KeyHash: "system:test",
 		KeyName: "test",
 		Model:   "gemini-3.8-flash",
@@ -74,8 +74,8 @@ func TestProbeReturnsReplyAndRecordsUnderCallerKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Probe failed: %v", err)
 	}
-	if reply != "reply to: who are you" {
-		t.Errorf("reply = %q, want %q", reply, "reply to: who are you")
+	if probed.Reply != "reply to: who are you" {
+		t.Errorf("reply = %q, want %q", probed.Reply, "reply to: who are you")
 	}
 
 	rec := h.records.all(t, 1)[0]
@@ -215,5 +215,99 @@ func TestWarmupRefusesOutOfRotationAndAbortsIfPausedDuringOpen(t *testing.T) {
 	h.records.mu.Unlock()
 	if gotRecs != 0 {
 		t.Fatalf("recorded warmup calls = %d, want 0", gotRecs)
+	}
+}
+
+func TestProbeBypassesOutOfRotationAndCooldownStates(t *testing.T) {
+	h := newHarness(t, 1, nil)
+	account := h.p.Account("acct0")
+	req := SystemCall{
+		KeyHash: "system:test",
+		KeyName: "test",
+		Model:   "gemini-3.8-flash",
+		Slug:    "gemini-3.8-flash-low",
+		Effort:  "low",
+		Group:   pool.GroupGemini,
+	}
+
+	states := []struct {
+		name  string
+		enter func()
+		check func(t *testing.T)
+		leave func()
+	}{
+		{
+			name:  "paused",
+			enter: func() { account.SetPaused(true) },
+			check: func(t *testing.T) {
+				if !account.Status().Paused {
+					t.Fatal("Probe cleared manual pause")
+				}
+			},
+			leave: func() { account.SetPaused(false) },
+		},
+		{
+			name:  "auto_paused",
+			enter: func() { account.PauseWithReason("TOS_VIOLATION") },
+			check: func(t *testing.T) {
+				if st := account.Status(); !st.Paused || st.PauseReason != "TOS_VIOLATION" {
+					t.Fatalf("Probe altered auto-pause: %+v", st)
+				}
+			},
+			leave: func() { account.SetPaused(false) },
+		},
+		{
+			name:  "disabled",
+			enter: func() { account.Disable(errors.New("stale auth error")) },
+			check: func(t *testing.T) {
+				if st := account.Status(); st.Disabled != "" {
+					t.Fatalf("Probe did not re-enable recovered account: %+v", st)
+				}
+			},
+			leave: func() {},
+		},
+		{
+			name:  "authRecheck",
+			enter: func() { account.BeginAuthRecheck(errors.New("proxy 502")) },
+			check: func(t *testing.T) {
+				if st := account.Status(); st.AuthRecheck != "" {
+					t.Fatalf("Probe did not clear recovered authRecheck: %+v", st)
+				}
+			},
+			leave: func() {},
+		},
+		{
+			name:  "blocked",
+			enter: func() { account.SetBlocked(errors.New("no proxy")) },
+			check: func(t *testing.T) {},
+			leave: func() { account.SetBlocked(nil) },
+		},
+		{
+			name:  "verify",
+			enter: func() { account.SetVerification(true, "https://accounts.google.com/v") },
+			check: func(t *testing.T) {},
+			leave: func() { account.SetVerification(false, "") },
+		},
+		{
+			name:  "cooldown",
+			enter: func() { account.Cool(pool.GroupGemini, time.Now().Add(time.Hour)) },
+			check: func(t *testing.T) {},
+			leave: func() { account.SetCooldown(pool.GroupGemini, time.Time{}, time.Now().Add(time.Second)) },
+		},
+	}
+
+	for _, tc := range states {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.enter()
+			defer tc.leave()
+			probed, err := h.gw.Probe(context.Background(), account, req)
+			if err != nil || probed.Reply != "reply to: who are you" {
+				t.Fatalf("Probe(%s) = %+v, %v", tc.name, probed, err)
+			}
+			tc.check(t)
+		})
+	}
+	if len(h.gw.Sessions()) != 0 || account.Turns() != 0 {
+		t.Fatalf("leaked session/turn after probes: sessions=%+v turns=%d", h.gw.Sessions(), account.Turns())
 	}
 }

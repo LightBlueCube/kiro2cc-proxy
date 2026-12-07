@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -1870,13 +1871,21 @@ func TestAccountTest(t *testing.T) {
 
 	acct := e.p.Account(add.body["id"].(string))
 	acct.PauseWithReason("HTTP 403 PERMISSION_DENIED: historical ban message")
-	if r := c.do("POST", path, map[string]any{"model": ""}, nil); r.status != http.StatusBadRequest {
-		t.Fatalf("test of auto-paused account = %d %s, want 400", r.status, r.raw)
-	} else if msg, _ := r.body["error"].(string); !strings.Contains(msg, "not available") ||
-		!strings.Contains(msg, "resume") || strings.Contains(msg, "PERMISSION_DENIED") {
-		t.Fatalf("auto-paused test error = %q, want not-available error without last error", msg)
+	if r := c.do("POST", path, map[string]any{"model": ""}, nil); r.status != http.StatusOK || r.body["reply"] != "reply to: who are you" {
+		t.Fatalf("test of auto-paused account = %d %s, want 200", r.status, r.raw)
+	}
+	if st := acct.Status(); !st.Paused || st.PauseReason == "" {
+		t.Fatalf("auto-paused state altered by test = %+v", st)
 	}
 	acct.SetPaused(false)
+
+	acct.Disable(errors.New("stale auth failure"))
+	if r := c.do("POST", path, map[string]any{"model": ""}, nil); r.status != http.StatusOK || r.body["reply"] != "reply to: who are you" {
+		t.Fatalf("test of disabled account = %d %s, want 200", r.status, r.raw)
+	}
+	if st := acct.Status(); st.Disabled != "" {
+		t.Fatalf("disabled account not re-enabled after successful test = %+v", st)
+	}
 }
 
 func TestUsageFiltersRespectSince(t *testing.T) {

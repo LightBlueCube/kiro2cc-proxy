@@ -1205,32 +1205,52 @@ views.accounts = container => {
     return { node, sync };
   }
 
+  function testModelOptions(a) {
+    if (a.models && a.models.length) return a.models;
+    const seen = new Map();
+    for (const other of accounts) {
+      for (const m of other.models || []) {
+        if (!seen.has(m.id)) seen.set(m.id, m);
+      }
+    }
+    return [...seen.values()];
+  }
+
   // makeTestPanel runs one "who are you" call through the account; the model
   // is picked from the offered ones or typed, empty = the cheapest.
   function makeTestPanel(a) {
     const accountID = a.id;
     const listID = `test-models-${accountID}`;
+    const datalist = h("datalist", { id: listID });
+    const sync = next => {
+      datalist.replaceChildren(...testModelOptions(next).map(m => h("option", { value: m.id }, m.name)));
+    };
+    sync(a);
     const model = h("input", { list: listID, placeholder: t("accounts.test.auto"), style: "width:240px" });
     const outcome = h("div");
     const run = event => {
       event.preventDefault();
       outcome.replaceChildren();
-      runCardAction(accountID, event.submitter, async () => {
-        const result = await api("POST", `accounts/${encodeURIComponent(accountID)}/test`, { model: model.value.trim() });
-        outcome.replaceChildren(
-          h("p", { class: "muted" }, t("accounts.test.result", { model: result.model, effort: result.effort, ms: result.duration_ms })),
-          h("p", { class: "mono" }, result.reply));
+      runCardAction(accountID, event.submitter, async snap => {
+        try {
+          const result = await api("POST", `accounts/${encodeURIComponent(accountID)}/test`, { model: model.value.trim() });
+          outcome.replaceChildren(
+            h("p", { class: "muted" }, t("accounts.test.result", { model: result.model, effort: result.effort, ms: result.duration_ms })),
+            h("p", { class: "mono" }, result.reply));
+        } finally {
+          await load(snap);
+        }
       });
     };
     const node = h("form", { class: "card", onsubmit: run },
       h("h3", {}, t("accounts.test.title")),
-      h("datalist", { id: listID }, (a.models || []).map(m => h("option", { value: m.id }, m.name))),
+      datalist,
       h("div", { class: "row" },
         h("label", {}, t("accounts.test.model"), model),
         h("button", { type: "submit", class: "primary" }, t("accounts.test.run")),
         h("button", { type: "button", onclick: () => { tests.delete(accountID); refreshCard(accountID); } }, t("accounts.test.close"))),
       outcome);
-    return { node };
+    return { node, sync };
   }
 
   // autoPauseNotice explains why the account was auto-paused and what to fix
@@ -1277,15 +1297,6 @@ views.accounts = container => {
     return accountBadge(a, h("span", { class: "badge ok" }, t("account.ready")));
   }
 
-  function testDisabledReason(a) {
-    const inactive = outOfRotation(a);
-    if (a.paused) return t("accounts.test.resume_first", { status: inactive });
-    if (inactive) return t("accounts.test.not_ready", { status: inactive });
-    if (allPoolsExhausted(a)) return t("accounts.test.not_ready", { status: t("account.cooling_down") });
-    if (!a.user) return t("accounts.test.not_ready", { status: t("account.not_checked") });
-    return "";
-  }
-
   function poolUsageLine(u) {
     if (!u) return null;
     const since = t("accounts.quota.used_since", { time: fmt.time(u.since) });
@@ -1325,7 +1336,9 @@ views.accounts = container => {
   function syncCardPanels(entry, a) {
     const routing = routings.get(a.id);
     if (routing) routing.sync(a);
-    const activePanels = [signins.get(a.id)?.node, imports.get(a.id)?.node, routing?.node, tests.get(a.id)?.node].filter(Boolean);
+    const test = tests.get(a.id);
+    if (test) test.sync(a);
+    const activePanels = [signins.get(a.id)?.node, imports.get(a.id)?.node, routing?.node, test?.node].filter(Boolean);
     const unchanged = entry.panels.children.length === activePanels.length
       && activePanels.every((n, i) => entry.panels.children[i] === n);
     if (!unchanged) entry.panels.replaceChildren(...activePanels);
@@ -1344,8 +1357,6 @@ views.accounts = container => {
   }
 
   function updateCardControls(entry, a) {
-    const testDisabled = testDisabledReason(a);
-    if (testDisabled) tests.delete(a.id);
     syncCardPanels(entry, a);
     const enc = encodeURIComponent(a.id);
     const act = (label, action, cls) => h("button", {
@@ -1378,8 +1389,6 @@ views.accounts = container => {
       needsSignin ? signinActions : null,
       act(t("accounts.refresh"), () => api("POST", `accounts/${enc}/refresh`)),
       tests.has(a.id) ? null : h("button", {
-        disabled: Boolean(testDisabled),
-        title: testDisabled || null,
         onclick: () => { tests.set(a.id, makeTestPanel(a)); refreshCard(a.id); },
       }, t("accounts.test")),
       a.paused ? act(t("accounts.resume"), () => api("POST", `accounts/${enc}/resume`)) : act(t("accounts.pause"), () => api("POST", `accounts/${enc}/pause`)),

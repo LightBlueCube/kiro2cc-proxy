@@ -401,9 +401,28 @@ func (a *Account) TryAcquire(group string) error {
 	return a.tryAcquire(group, 0)
 }
 
+// TryAcquireSlot reserves a turn slot regardless of whether the account is in
+// rotation or cooling down, failing only when the account was removed or all
+// worker slots are busy.
+func (a *Account) TryAcquireSlot() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.removed {
+		return fmt.Errorf("account %s was removed", a.name)
+	}
+	if int64(a.turns) >= a.pool.turnsPerAccount.Load() {
+		return ErrSlotBusy
+	}
+	a.turns++
+	return nil
+}
+
 func (a *Account) tryAcquire(group string, idle int) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.removed {
+		return fmt.Errorf("account %s was removed", a.name)
+	}
 	if err := a.unavailableLocked(group); err != nil {
 		return err
 	}
