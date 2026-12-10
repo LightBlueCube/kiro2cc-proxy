@@ -130,7 +130,7 @@ func TestCancelledRequestBeforeHeadersDoesNotReportBadGateway(t *testing.T) {
 	var mu sync.Mutex
 	var reports []reportedCall
 	var saved []Captured
-	endpoint, err := srv.Register("main", "", nil, nil, nil, func(session, model string, err *CallError) bool {
+	endpoint, err := srv.Register("main", (&net.Dialer{}).DialContext, nil, nil, nil, func(session, model string, err *CallError) bool {
 		mu.Lock()
 		reports = append(reports, reportedCall{session, err})
 		mu.Unlock()

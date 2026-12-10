@@ -1,9 +1,10 @@
 // Package cloudcode is the loopback reverse proxy for agy's Cloud Code
 // API. Each account's agy runs with --cloud_code_endpoint pointing at its
-// own path prefix here; the proxy forwards to the real endpoint through
-// the account's egress proxy, so routing and traffic stats stay in egress.
+// own path prefix here; the proxy dials the real endpoint through the
+// account's injected egress dialer, so routing and traffic stats stay in
+// egress without an extra loopback TCP hop.
 //
-//	agy ──http──▶ 127.0.0.1:port/<account>/v1internal:… ──▶ egress ──▶ daily-cloudcode-pa.googleapis.com
+//	agy ──http──▶ 127.0.0.1:port/<account>/v1internal:… ──DialFunc──▶ egress ──▶ daily-cloudcode-pa.googleapis.com
 //
 // Only the model catalog (fetchAvailableModels) is rewritten: agy's
 // checkpointer experiments are disabled and the window of models that have
@@ -16,6 +17,7 @@ package cloudcode
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +33,9 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+// DialFunc opens an outbound TCP connection for an account's Cloud Code traffic.
+type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // DefaultUpstream is the endpoint agy 1.5.3 uses without the flag.
 const DefaultUpstream = "https://daily-cloudcode-pa.googleapis.com"
@@ -48,11 +53,10 @@ const (
 
 const (
 	readHeaderTimeout   = 30 * time.Second
-	dialTimeout         = 10 * time.Second
 	idleConnTimeout     = 60 * time.Second
 	tlsHandshakeTimeout = 15 * time.Second
-	// HTTP/2 health checks detect half-open upstream tunnels behind a
-	// loopback proxy where kernel TCP keepalive cannot see remote drops.
+	// HTTP/2 health checks detect half-open upstream tunnels behind an
+	// upstream proxy where kernel TCP keepalive cannot see remote drops.
 	http2SendPingTimeout  = 15 * time.Second
 	http2PingTimeout      = 10 * time.Second
 	http2WriteByteTimeout = 15 * time.Second
@@ -134,22 +138,19 @@ func Start(upstream string, log *slog.Logger) (*Server, error) {
 // Close stops the proxy; requests in flight fail.
 func (s *Server) Close() error { return s.http.Close() }
 
-// Register routes the account's Cloud Code traffic through egressURL (its
-// egress proxy URL with credentials) and returns the endpoint its agy
-// must use. onVerification learns whether Google wants the account
-// verified; onLocationUnsupported learns when Google rejects a call for
-// the account's exit location; onAccountDisabled learns when Google bans
-// the account; onModelCall learns how each generation call went and may
+// Register routes the account's Cloud Code traffic through dial and returns
+// the endpoint its agy must use. A nil dial is rejected so traffic cannot
+// silently bypass egress routing. onVerification learns whether Google wants
+// the account verified; onLocationUnsupported learns when Google rejects a
+// call for the account's exit location; onAccountDisabled learns when Google
+// bans the account; onModelCall learns how each generation call went and may
 // stop a session.
-func (s *Server) Register(name, egressURL string, onVerification VerificationFunc, onLocationUnsupported LocationUnsupportedFunc, onAccountDisabled AccountDisabledFunc, onModelCall ModelCallFunc) (string, error) {
-	egress, err := url.Parse(egressURL)
-	if err != nil {
-		return "", fmt.Errorf("egress URL for %s: %w", name, err)
+func (s *Server) Register(name string, dial DialFunc, onVerification VerificationFunc, onLocationUnsupported LocationUnsupportedFunc, onAccountDisabled AccountDisabledFunc, onModelCall ModelCallFunc) (string, error) {
+	if dial == nil {
+		return "", fmt.Errorf("egress dialer for %s is nil", name)
 	}
-	dialer := &net.Dialer{Timeout: dialTimeout}
 	transport := &http.Transport{
-		Proxy:               http.ProxyURL(egress),
-		DialContext:         dialer.DialContext,
+		DialContext:         dial,
 		ForceAttemptHTTP2:   true,
 		IdleConnTimeout:     idleConnTimeout,
 		TLSHandshakeTimeout: tlsHandshakeTimeout,

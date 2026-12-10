@@ -43,7 +43,7 @@ const (
 
 type ruleAction struct {
 	kind  actionKind
-	proxy string // http://host:port for actionCustomProxy
+	route compiledRoute // precompiled http://host:port for actionCustomProxy
 }
 
 type portRange struct {
@@ -355,7 +355,7 @@ func parseAction(raw string) (ruleAction, error) {
 		if err != nil {
 			return ruleAction{}, err
 		}
-		return ruleAction{kind: actionCustomProxy, proxy: proxy}, nil
+		return ruleAction{kind: actionCustomProxy, route: compileRoute(Route{Proxy: proxy})}, nil
 	}
 	return ruleAction{}, fmt.Errorf("unknown target %q (want REJECT, REJECT-DROP, PROXY, DIRECT, PASS, or http://host:port)", raw)
 }
@@ -380,10 +380,25 @@ func parseTarget(target string) targetAddr {
 		port = uint16(p)
 	}
 	host = strings.TrimRight(strings.ToLower(host), ".")
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return targetAddr{ip: ip.Unmap().WithZone(""), port: port}
+	if looksLikeIP(host) {
+		if ip, err := netip.ParseAddr(host); err == nil {
+			return targetAddr{ip: ip.Unmap().WithZone(""), port: port}
+		}
 	}
 	return targetAddr{domain: host, port: port}
+}
+
+// looksLikeIP avoids netip.ParseAddr's error-allocation path for hostnames
+// that cannot be IPv4 or IPv6 literals.
+func looksLikeIP(host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.IndexByte(host, ':') >= 0 {
+		return true
+	}
+	last := host[len(host)-1]
+	return last >= '0' && last <= '9'
 }
 
 func (a targetAddr) hostLabel() string {
@@ -456,14 +471,16 @@ func wildcardMatch(pattern, s string) bool {
 }
 
 type decision struct {
-	route  Route
+	route  compiledRoute
+	host   string
 	reject bool
 	drop   bool
 	rule   string
 }
 
-func resolve(rules []Rule, accountRoute Route, target string) decision {
+func resolve(rules []Rule, accountRoute compiledRoute, target string) decision {
 	addr := parseTarget(target)
+	host := addr.hostLabel()
 	for _, r := range rules {
 		if !r.match(addr) {
 			continue
@@ -472,16 +489,16 @@ func resolve(rules []Rule, accountRoute Route, target string) decision {
 		case actionPass:
 			continue
 		case actionReject:
-			return decision{reject: true, rule: r.raw}
+			return decision{host: host, reject: true, rule: r.raw}
 		case actionRejectDrop:
-			return decision{reject: true, drop: true, rule: r.raw}
+			return decision{host: host, reject: true, drop: true, rule: r.raw}
 		case actionDirect:
-			return decision{route: Route{Direct: true}, rule: r.raw}
+			return decision{route: compiledRoute{Route: Route{Direct: true}}, host: host, rule: r.raw}
 		case actionCustomProxy:
-			return decision{route: Route{Proxy: r.action.proxy}, rule: r.raw}
+			return decision{route: r.action.route, host: host, rule: r.raw}
 		case actionProxy:
-			return decision{route: accountRoute, rule: r.raw}
+			return decision{route: accountRoute, host: host, rule: r.raw}
 		}
 	}
-	return decision{route: accountRoute}
+	return decision{route: accountRoute, host: host}
 }

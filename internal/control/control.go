@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -682,9 +683,12 @@ func (c *Control) RenameAccount(ctx context.Context, id, newName string) (oldNam
 // accountProxy.
 func (c *Control) addToPool(id, name string, env []string, accountProxy string) (*pool.Account, error) {
 	egressURL := c.cfg.Egress.Register(id)
+	dial := func(ctx context.Context, _, addr string) (net.Conn, error) {
+		return c.cfg.Egress.DialContext(ctx, id, addr)
+	}
 	// A report after the account left the pool (a call in flight while it
 	// was removed) has no account to go to.
-	endpoint, err := c.cfg.CloudCode.Register(id, egressURL, func(v *cloudcode.Verification) {
+	endpoint, err := c.cfg.CloudCode.Register(id, dial, func(v *cloudcode.Verification) {
 		account := c.cfg.Pool.Account(id)
 		if account == nil {
 			return

@@ -1,7 +1,6 @@
 package cloudcode
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"io"
@@ -117,7 +116,11 @@ func TestRegisterTransportConfig(t *testing.T) {
 	}
 	defer srv.Close()
 
-	if _, err := srv.Register("main", "http://127.0.0.1:1", nil, nil, nil, nil); err != nil {
+	if _, err := srv.Register("main", nil, nil, nil, nil, nil); err == nil {
+		t.Fatal("nil dialer succeeded, want error")
+	}
+
+	if _, err := srv.Register("main", (&net.Dialer{}).DialContext, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -125,6 +128,9 @@ func TestRegisterTransportConfig(t *testing.T) {
 	tr := srv.accounts["main"].transport
 	srv.mu.Unlock()
 
+	if tr.Proxy != nil {
+		t.Fatal("Proxy is non-nil, want direct in-process DialContext")
+	}
 	if tr.DialContext == nil {
 		t.Fatal("DialContext is nil")
 	}
@@ -145,8 +151,8 @@ func TestRegisterTransportConfig(t *testing.T) {
 }
 
 // TestHTTP2PingRecoversFromBlackholedTunnel verifies that a silently dropped
-// tunnel behind a loopback CONNECT proxy is detected by HTTP/2 PING and
-// replaced with a fresh connection rather than hanging subsequent requests.
+// tunnel behind an upstream proxy is detected by HTTP/2 PING and replaced with
+// a fresh connection rather than hanging subsequent requests.
 func TestHTTP2PingRecoversFromBlackholedTunnel(t *testing.T) {
 	var sawHTTP2 atomic.Bool
 	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -160,7 +166,7 @@ func TestHTTP2PingRecoversFromBlackholedTunnel(t *testing.T) {
 	upstream.StartTLS()
 	defer upstream.Close()
 
-	// Local CONNECT proxy whose first tunnel can be switched to silently drop
+	// Local TCP relay whose first tunnel can be switched to silently drop
 	// traffic while leaving both TCP sockets open.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -199,6 +205,7 @@ func TestHTTP2PingRecoversFromBlackholedTunnel(t *testing.T) {
 		}
 	}
 
+	upstreamAddr := upstream.Listener.Addr().String()
 	go func() {
 		for {
 			client, err := ln.Accept()
@@ -208,20 +215,12 @@ func TestHTTP2PingRecoversFromBlackholedTunnel(t *testing.T) {
 			trackConn(client)
 			go func() {
 				defer client.Close()
-				br := bufio.NewReader(client)
-				req, err := http.ReadRequest(br)
-				if err != nil || req.Method != http.MethodConnect {
-					return
-				}
-				target, err := net.Dial("tcp", req.Host)
+				target, err := net.Dial("tcp", upstreamAddr)
 				if err != nil {
 					return
 				}
 				trackConn(target)
 				defer target.Close()
-				if _, err := io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
-					return
-				}
 				var drop *atomic.Bool
 				if tunnelCount.Add(1) == 1 {
 					drop = &blackholeFirst
@@ -229,18 +228,7 @@ func TestHTTP2PingRecoversFromBlackholedTunnel(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					buf := make([]byte, 4096)
-					for {
-						n, err := br.Read(buf)
-						if n > 0 && (drop == nil || !drop.Load()) {
-							if _, werr := target.Write(buf[:n]); werr != nil {
-								return
-							}
-						}
-						if err != nil {
-							return
-						}
-					}
+					forward(target, client, drop)
 				}()
 				forward(client, target, drop)
 				<-done
@@ -254,7 +242,11 @@ func TestHTTP2PingRecoversFromBlackholedTunnel(t *testing.T) {
 	}
 	defer srv.Close()
 
-	endpoint, err := srv.Register("main", "http://"+ln.Addr().String(), nil, nil, nil, nil)
+	relayAddr := ln.Addr().String()
+	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, relayAddr)
+	}
+	endpoint, err := srv.Register("main", dial, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
