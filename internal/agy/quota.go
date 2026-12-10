@@ -127,14 +127,16 @@ func (p *Proc) ensureLanguageServer(ctx context.Context, spec SessionSpec, force
 	}
 	deadline := time.Now().Add(lsCallTimeout)
 	for time.Now().Before(deadline) {
-		if ports, err := p.lsPorts(); err != nil || len(ports) > 0 {
-			return probe, models, err
+		if _, err := p.lsPort(probe); err == nil {
+			return probe, models, nil
 		}
 		select {
 		case <-time.After(100 * time.Millisecond):
+		case <-p.done:
+			return probe, models, p.Err()
 		case <-ctx.Done():
 			return probe, models, ctx.Err()
 		}
 	}
-	return probe, models, errNoLanguageServer
+	return probe, models, ErrNoLanguageServer
 }

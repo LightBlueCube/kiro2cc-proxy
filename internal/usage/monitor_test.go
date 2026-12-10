@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -1151,5 +1153,124 @@ func TestRefreshAllowsDistinctAccountsConcurrently(t *testing.T) {
 	}
 	if err := <-slowDone; err != nil {
 		t.Fatalf("slow refresh failed: %v", err)
+	}
+}
+
+func TestSampleRunningSkipsExitedLanguageServer(t *testing.T) {
+	ctx := context.Background()
+	e := newMonitorEnv(t)
+	account := e.p.Account("a")
+	if _, err := e.monitor.Refresh(ctx, account); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+
+	// Case 1: worker/process exits while SampleRunning waits on sampleMu.
+	procs := account.LiveProcs()
+	if len(procs) != 1 {
+		t.Fatalf("live procs = %d, want 1", len(procs))
+	}
+	proc1 := procs[0]
+	e.monitor.sampleMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.monitor.SampleRunning(ctx, account)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	account.Restart()
+	<-proc1.Done()
+	e.monitor.sampleMu.Unlock()
+	<-done
+
+	if q, ok := e.monitor.Latest(account.ID()); !ok || q.Err != "" {
+		t.Fatalf("sample error recorded after process exit during sampleMu wait: ok=%v err=%q", ok, q.Err)
+	}
+
+	// Case 2: candidate LS port refuses connection mid-call (ECONNREFUSED).
+	if _, err := e.monitor.Refresh(ctx, account); err != nil {
+		t.Fatalf("second refresh: %v", err)
+	}
+	proc2 := account.LiveProcs()[0]
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, deadPort, _ := net.SplitHostPort(ln.Addr().String())
+	_ = ln.Close()
+	deadWorkerLog := filepath.Join(account.GeminiDir(), "antigravity-cli", "log", fmt.Sprintf("acp-worker-99991231_235959-%d.log", proc2.PID()))
+	if err := os.WriteFile(deadWorkerLog, []byte("Language server listening on random port at "+deadPort+" for HTTP\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := proc2.HasLanguageServer(); err != nil || !has {
+		t.Fatalf("HasLanguageServer() = (%v, %v), want (true, nil)", has, err)
+	}
+	e.monitor.SampleRunning(ctx, account)
+	if q, ok := e.monitor.Latest(account.ID()); !ok || q.Err != "" {
+		t.Fatalf("sample error recorded on ECONNREFUSED: ok=%v err=%q", ok, q.Err)
+	}
+}
+
+func TestRefreshFallsBackToProbeWhenBorrowedLSExits(t *testing.T) {
+	ctx := context.Background()
+	e, countMethod := newMonitorEnvWithEnv(t)
+	account := e.p.Account("a")
+	if _, err := e.monitor.Refresh(ctx, account); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+	if account.Models() == nil {
+		t.Fatal("initial refresh did not populate models")
+	}
+	proc1 := account.LiveProcs()[0]
+	sessionsBefore := countMethod("session/new")
+
+	// Hold sampleMu so Refresh #2 borrows proc1's existing LS (probe == "")
+	// via EnsureLanguageServer, then kill proc1 before sampleLocked runs.
+	e.monitor.sampleMu.Lock()
+	type refreshRes struct {
+		q   AccountQuota
+		err error
+	}
+	done := make(chan refreshRes, 1)
+	go func() {
+		q, err := e.monitor.Refresh(ctx, account)
+		done <- refreshRes{q, err}
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.monitor.mu.Lock()
+		_, started := e.monitor.refreshing[account.ID()]
+		e.monitor.mu.Unlock()
+		if started {
+			break
+		}
+		if time.Now().After(deadline) {
+			e.monitor.sampleMu.Unlock()
+			t.Fatal("refresh did not start in time")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if got := countMethod("session/new"); got != sessionsBefore {
+		e.monitor.sampleMu.Unlock()
+		t.Fatalf("refresh opened a probe before borrowing failed: session/new = %d, want %d", got, sessionsBefore)
+	}
+
+	account.Restart()
+	<-proc1.Done()
+	e.monitor.sampleMu.Unlock()
+
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("refresh after borrowed worker exit failed: %v", res.err)
+	}
+	if res.q.Err != "" {
+		t.Fatalf("refresh recorded transient sample error: %q", res.q.Err)
+	}
+	if got := countMethod("session/new"); got != sessionsBefore+1 {
+		t.Fatalf("fallback probe session/new count = %d, want %d", got, sessionsBefore+1)
+	}
+	if live := account.LiveProcs(); len(live) != 1 || live[0].PID() == proc1.PID() {
+		t.Fatalf("expected fresh process after fallback probe; old=%d live=%v", proc1.PID(), live)
 	}
 }

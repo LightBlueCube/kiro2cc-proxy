@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"syscall"
 	"time"
 )
 
@@ -168,9 +169,10 @@ func lsPost(ctx context.Context, port, method string, params, out any) error {
 	return nil
 }
 
-// errNoLanguageServer means the process has not started one yet: agy
-// starts it with the first session.
-var errNoLanguageServer = errors.New("no language server yet")
+// ErrNoLanguageServer means no running language server is reachable for the
+// process: none has started yet, or every candidate worker exited before
+// accepting the connection.
+var ErrNoLanguageServer = errors.New("no language server yet")
 
 // accountCall calls an account-level method on any of the process's
 // language servers, newest first; workers exit with their sessions, so
@@ -181,17 +183,25 @@ func (p *Proc) accountCall(ctx context.Context, method string, out any) error {
 		return err
 	}
 	if len(ports) == 0 {
-		return errNoLanguageServer
+		return ErrNoLanguageServer
 	}
 	var errs []error
+	allRefused := true
 	for _, port := range ports {
 		err := lsPost(ctx, port, method, map[string]any{}, out)
 		if err == nil {
 			return nil
 		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			allRefused = false
+		}
 		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	joined := errors.Join(errs...)
+	if allRefused {
+		return fmt.Errorf("%w: %w", ErrNoLanguageServer, joined)
+	}
+	return joined
 }
 
 // HasLanguageServer reports whether one of the process's language servers

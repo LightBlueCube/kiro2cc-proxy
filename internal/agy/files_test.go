@@ -1,9 +1,16 @@
 package agy
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -99,5 +106,126 @@ func TestLiveWorkersUnassignedSessions(t *testing.T) {
 	workers := liveWorkers(front, group)
 	if len(workers) != 1 || workers[0].Sessions == nil || len(workers[0].Sessions) != 0 {
 		t.Fatalf("workers = %#v, want non-nil empty Sessions slice", workers)
+	}
+}
+
+func TestParseProcStatStates(t *testing.T) {
+	live := []byte("1234 (agy (worker)) S 100 100 100 0 -1 0 0 0 0 0 150 50 0 0 20 0 1 0 100\n")
+	cpu, group, err := parseProcStat(live)
+	if err != nil {
+		t.Fatalf("live stat rejected: %v", err)
+	}
+	if group != 100 || cpu != 2.0 {
+		t.Fatalf("live stat = (cpu=%v, group=%d), want (2.0, 100)", cpu, group)
+	}
+
+	for _, state := range []string{"Z", "X"} {
+		dead := []byte(fmt.Sprintf("1234 (agy) %s 100 100 100 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 100\n", state))
+		if _, _, err := parseProcStat(dead); err == nil {
+			t.Fatalf("state %s accepted, want error", state)
+		}
+	}
+}
+
+func TestAccountCallErrNoLanguageServer(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	startSleep := func(pgid int) *exec.Cmd {
+		cmd := exec.Command(exe)
+		cmd.Env = append(os.Environ(), envWorkerSleepStub+"=1")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: pgid}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+		return cmd
+	}
+	closedPort := func() string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, port, _ := net.SplitHostPort(ln.Addr().String())
+		_ = ln.Close()
+		return port
+	}
+
+	front := startSleep(0)
+	worker2 := startSleep(front.Process.Pid)
+
+	geminiDir := t.TempDir()
+	logs := filepath.Join(geminiDir, logDir)
+	if err := os.MkdirAll(logs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	frontLog := filepath.Join(logs, fmt.Sprintf("acp-front-20260101_000000-%d.log", front.Process.Pid))
+	worker1Log := filepath.Join(logs, fmt.Sprintf("acp-worker-20260101_000000-%d.log", front.Process.Pid))
+	worker2Log := filepath.Join(logs, fmt.Sprintf("acp-worker-20260101_000001-%d.log", worker2.Process.Pid))
+	p := &Proc{cfg: ProcConfig{GeminiDir: geminiDir}, cmd: front}
+
+	// No workers started -> ErrNoLanguageServer.
+	if err := os.WriteFile(frontLog, []byte("I0101 00:00:00.000000 1 front.go:1] front: ready\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := p.accountCall(context.Background(), "GetUserStatus", &out); !errors.Is(err, ErrNoLanguageServer) {
+		t.Fatalf("empty workers err = %v, want ErrNoLanguageServer", err)
+	}
+
+	// Single worker with closed port -> ErrNoLanguageServer wrapping ECONNREFUSED.
+	deadPort := closedPort()
+	frontText := fmt.Sprintf("I0101 00:00:00.000000 1 front.go:1] front: started worker 1 (pid %d)\n", front.Process.Pid)
+	if err := os.WriteFile(frontLog, []byte(frontText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(worker1Log, []byte("Language server listening on random port at "+deadPort+" for HTTP\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = p.accountCall(context.Background(), "GetUserStatus", &out)
+	if !errors.Is(err, ErrNoLanguageServer) || !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Fatalf("all refused err = %v, want ErrNoLanguageServer + ECONNREFUSED", err)
+	}
+
+	// Newest worker refused, older worker returns HTTP 500 -> real error, NOT ErrNoLanguageServer.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer failSrv.Close()
+	_, failPort, _ := net.SplitHostPort(failSrv.Listener.Addr().String())
+	frontBoth := fmt.Sprintf(
+		"I0101 00:00:00.000000 1 front.go:1] front: started worker 1 (pid %d)\n"+
+			"I0101 00:00:00.000001 1 front.go:1] front: started worker 2 (pid %d)\n",
+		front.Process.Pid, worker2.Process.Pid,
+	)
+	if err := os.WriteFile(frontLog, []byte(frontBoth), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(worker1Log, []byte("Language server listening on random port at "+failPort+" for HTTP\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(worker2Log, []byte("Language server listening on random port at "+deadPort+" for HTTP\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = p.accountCall(context.Background(), "GetUserStatus", &out)
+	if err == nil || errors.Is(err, ErrNoLanguageServer) {
+		t.Fatalf("mixed refused + 500 err = %v, want non-nil real error (not ErrNoLanguageServer)", err)
+	}
+
+	// Newest worker refused, older worker answers 200 OK -> succeeds via fallback port.
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer okSrv.Close()
+	_, okPort, _ := net.SplitHostPort(okSrv.Listener.Addr().String())
+	if err := os.WriteFile(worker1Log, []byte("Language server listening on random port at "+okPort+" for HTTP\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.accountCall(context.Background(), "GetUserStatus", &out); err != nil {
+		t.Fatalf("fallback to older live port failed: %v", err)
 	}
 }

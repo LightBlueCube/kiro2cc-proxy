@@ -4,6 +4,7 @@ package usage
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"sync"
@@ -137,9 +138,16 @@ func (m *Monitor) SampleRunning(ctx context.Context, account *pool.Account) {
 	if proc == nil {
 		return // no agy, or its idle sessions were all closed
 	}
-	if _, err := m.sample(ctx, account, proc, cooldownBackground); err == nil {
+	_, err = m.sample(ctx, account, nil, cooldownBackground)
+	if err == nil {
 		account.Enable()
+		return
 	}
+	if errors.Is(err, agy.ErrNoLanguageServer) {
+		m.cfg.Log.Debug("skipping quota sample: language server exited", "account", account.Name(), "err", err)
+		return
+	}
+	m.fail(account, err)
 }
 
 // maxQuotaHold bounds how long KeepForQuota keeps an idle account's agy
@@ -424,11 +432,12 @@ func (m *Monitor) tryRefresh(ctx context.Context, account *pool.Account, mode co
 		return q, false, err
 	}
 	defer release()
+
 	proc, err := account.Proc(ctx, m.cfg.Profile)
+	spec := agy.SessionSpec{Cwd: account.Workspace()}
 	probe := ""
 	var models []agy.ModelInfo
 	if err == nil {
-		spec := agy.SessionSpec{Cwd: account.Workspace()}
 		st := account.Status()
 		if forceProbe || st.Disabled != "" || st.AuthRecheck != "" || account.Models() == nil {
 			probe, models, err = proc.ProbeLanguageServer(ctx, spec)
@@ -445,8 +454,32 @@ func (m *Monitor) tryRefresh(ctx context.Context, account *pool.Account, mode co
 		q, _ := m.Latest(account.ID())
 		return q, false, err
 	}
+
 	q, err := m.sample(ctx, account, proc, mode)
-	return q, true, err
+	if probe == "" && errors.Is(err, agy.ErrNoLanguageServer) {
+		// The borrowed worker exited before sampling finished; fall back once
+		// to a dedicated probe session.
+		proc, err = account.Proc(ctx, m.cfg.Profile)
+		if err == nil {
+			probe, models, err = proc.ProbeLanguageServer(ctx, spec)
+		}
+		if probe != "" {
+			account.SetModels(models)
+			defer m.closeProbe(account.Name(), proc, probe)
+		}
+		if err != nil {
+			m.fail(account, err)
+			q, _ := m.Latest(account.ID())
+			return q, false, err
+		}
+		q, err = m.sample(ctx, account, proc, mode)
+	}
+	if err != nil {
+		m.fail(account, err)
+		q, _ := m.Latest(account.ID())
+		return q, true, err
+	}
+	return q, true, nil
 }
 
 // closeProbe closes the empty session Refresh opened to start a language
@@ -475,9 +508,21 @@ func (m *Monitor) sample(ctx context.Context, account *pool.Account, proc *agy.P
 func (m *Monitor) sampleLocked(ctx context.Context, account *pool.Account, proc *agy.Proc, mode cooldownSyncMode) (AccountQuota, error) {
 	m.sampleMu.Lock()
 	defer m.sampleMu.Unlock()
+	id, name := account.ID(), account.Name()
+	if proc == nil {
+		var err error
+		proc, err = withLanguageServer(account.LiveProcs())
+		if err != nil {
+			q, _ := m.Latest(id)
+			return q, err
+		}
+		if proc == nil {
+			q, _ := m.Latest(id)
+			return q, agy.ErrNoLanguageServer
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, sampleTimeout)
 	defer cancel()
-	id, name := account.ID(), account.Name()
 	oldestRun, _ := account.OldestRun()
 	user, err := proc.UserStatus(ctx)
 	fetchedAt := time.Now()
@@ -486,7 +531,6 @@ func (m *Monitor) sampleLocked(ctx context.Context, account *pool.Account, proc 
 		groups, err = proc.Quota(ctx)
 	}
 	if err != nil {
-		m.fail(account, err)
 		q, _ := m.Latest(id)
 		return q, err
 	}

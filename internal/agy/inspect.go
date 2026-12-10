@@ -102,18 +102,11 @@ func readResources(pid int) (Resources, int, error) {
 	if err != nil {
 		return Resources{}, 0, err
 	}
-	end := bytes.LastIndexByte(stat, ')')
-	if end < 0 {
-		return Resources{}, 0, errors.New("malformed /proc stat")
+	cpuSeconds, group, err := parseProcStat(stat)
+	if err != nil {
+		return Resources{}, 0, err
 	}
-	fields := strings.Fields(string(stat[end+1:]))
-	if len(fields) < 13 {
-		return Resources{}, 0, errors.New("short /proc stat")
-	}
-	group, _ := strconv.Atoi(fields[2])
-	utime, _ := strconv.ParseInt(fields[11], 10, 64)
-	stime, _ := strconv.ParseInt(fields[12], 10, 64)
-	res := Resources{CPUSeconds: float64(utime+stime) / clockTicksPerSecond}
+	res := Resources{CPUSeconds: cpuSeconds}
 
 	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 	if err != nil {
@@ -126,6 +119,26 @@ func readResources(pid int) (Resources, int, error) {
 		}
 	}
 	return res, group, nil
+}
+
+// parseProcStat extracts CPU seconds and process group from /proc/<pid>/stat,
+// rejecting zombie ("Z") and dead ("X") processes.
+func parseProcStat(stat []byte) (cpuSeconds float64, group int, err error) {
+	end := bytes.LastIndexByte(stat, ')')
+	if end < 0 {
+		return 0, 0, errors.New("malformed /proc stat")
+	}
+	fields := strings.Fields(string(stat[end+1:]))
+	if len(fields) < 13 {
+		return 0, 0, errors.New("short /proc stat")
+	}
+	if fields[0] == "Z" || fields[0] == "X" {
+		return 0, 0, errors.New("process exited")
+	}
+	group, _ = strconv.Atoi(fields[2])
+	utime, _ := strconv.ParseInt(fields[11], 10, 64)
+	stime, _ := strconv.ParseInt(fields[12], 10, 64)
+	return float64(utime+stime) / clockTicksPerSecond, group, nil
 }
 
 // CloseSession ends the session in this process, and its worker exits.
