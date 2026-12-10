@@ -158,6 +158,11 @@ func StartProc(ctx context.Context, cfg ProcConfig) (*Proc, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	if cfg.GeminiDir != "" {
+		if err := ensureDefaultProject(cfg.GeminiDir); err != nil {
+			return nil, fmt.Errorf("ensure default project: %w", err)
+		}
+	}
 	args := []string{"acp", "--gemini-dir", cfg.GeminiDir, "--disable-telemetry", "--sandbox", "--process-per-session"}
 	if cfg.Agent != "" {
 		args = append(args, "--agent", cfg.Agent)

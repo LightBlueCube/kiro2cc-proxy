@@ -23,12 +23,31 @@ import (
 // conversation_summaries.db also holds a row per session; it stays, since
 // running processes keep that database open.
 const (
-	conversationsDir = "antigravity-cli/conversations"
-	brainDir         = "antigravity-cli/brain"
-	annotationsDir   = "antigravity-cli/annotations"
-	logDir           = "antigravity-cli/log"
-	crashDir         = "antigravity-cli/crashes"
+	conversationsDir   = "antigravity-cli/conversations"
+	brainDir           = "antigravity-cli/brain"
+	annotationsDir     = "antigravity-cli/annotations"
+	logDir             = "antigravity-cli/log"
+	crashDir           = "antigravity-cli/crashes"
+	defaultProjectFile = "config/projects/default-cli-project.json"
 )
+
+// defaultProjectJSON matches the config agy's interactive CLI writes via
+// project.GetOrCreateDefaultProject. agy acp 1.5.3 sets its backend project ID
+// to "default-cli-project" without creating the file, which otherwise makes
+// every session and turn log project_store_get_file_missing errors.
+const defaultProjectJSON = "{\n  \"id\": \"default-cli-project\",\n  \"name\": \"CLI Project\",\n  \"projectResources\": {}\n}\n"
+
+// ensureDefaultProject seeds <geminiDir>/config/projects/default-cli-project.json
+// if absent; an existing file is left untouched.
+func ensureDefaultProject(geminiDir string) error {
+	path := filepath.Join(geminiDir, defaultProjectFile)
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return writePrivate(path, []byte(defaultProjectJSON))
+}
 
 // logName is a process log, acp-<kind>-<YYYYMMDD_HHMMSS>-<pid>.log.
 var logName = regexp.MustCompile(`^acp-[a-z]+-\d{8}_\d{6}-(\d+)\.log$`)

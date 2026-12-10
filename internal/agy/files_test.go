@@ -2,6 +2,7 @@ package agy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -227,5 +228,70 @@ func TestAccountCallErrNoLanguageServer(t *testing.T) {
 	}
 	if err := p.accountCall(context.Background(), "GetUserStatus", &out); err != nil {
 		t.Fatalf("fallback to older live port failed: %v", err)
+	}
+}
+
+func TestEnsureDefaultProject(t *testing.T) {
+	geminiDir := t.TempDir()
+	path := filepath.Join(geminiDir, defaultProjectFile)
+
+	if err := ensureDefaultProject(geminiDir); err != nil {
+		t.Fatalf("ensureDefaultProject: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat default project: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("default project mode = %o, want 600", perm)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read default project: %v", err)
+	}
+	var got struct {
+		ID               string         `json:"id"`
+		Name             string         `json:"name"`
+		ProjectResources map[string]any `json:"projectResources"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal default project: %v", err)
+	}
+	if got.ID != "default-cli-project" || got.Name != "CLI Project" || got.ProjectResources == nil {
+		t.Fatalf("unexpected default project content: %+v (%q)", got, string(raw))
+	}
+
+	// Existing file must not be overwritten or touched.
+	custom := []byte(`{"id":"default-cli-project","name":"Custom"}`)
+	past := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.WriteFile(path, custom, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureDefaultProject(geminiDir); err != nil {
+		t.Fatalf("second ensureDefaultProject: %v", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(custom) {
+		t.Fatalf("existing file overwritten: got %q, want %q", after, custom)
+	}
+	afterInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterInfo.ModTime().Equal(past) {
+		t.Fatalf("existing file mtime changed: got %v, want %v", afterInfo.ModTime(), past)
+	}
+
+	// StartProc seeds the default project file before spawning agy.
+	proc, _ := startFakeProc(t)
+	procProj := filepath.Join(proc.cfg.GeminiDir, defaultProjectFile)
+	if _, err := os.Stat(procProj); err != nil {
+		t.Fatalf("StartProc did not seed %s: %v", procProj, err)
 	}
 }
