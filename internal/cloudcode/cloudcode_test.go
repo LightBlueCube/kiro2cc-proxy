@@ -2,6 +2,7 @@ package cloudcode
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -138,6 +139,9 @@ func TestRegisterTransportConfig(t *testing.T) {
 	}
 	if !tr.ForceAttemptHTTP2 {
 		t.Fatal("ForceAttemptHTTP2 is false")
+	}
+	if !tr.DisableCompression {
+		t.Fatal("DisableCompression is false")
 	}
 	if tr.IdleConnTimeout != idleConnTimeout || tr.TLSHandshakeTimeout != tlsHandshakeTimeout {
 		t.Fatalf("timeouts = idle %v / tls %v, want %v / %v", tr.IdleConnTimeout, tr.TLSHandshakeTimeout, idleConnTimeout, tlsHandshakeTimeout)
@@ -454,5 +458,136 @@ func TestBufferReplayableBodyOversizedStreamsWithoutGetBody(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("streamed body len = %d, want %d", len(got), len(payload))
+	}
+}
+
+// TestAcceptEncodingPassthroughAndGzippedCatalogRewrite verifies that cloudcode
+// preserves agy's Accept-Encoding header verbatim (including its absence) while
+// decoding gzipped fetchAvailableModels responses for checkpointer rewriting.
+func TestAcceptEncodingPassthroughAndGzippedCatalogRewrite(t *testing.T) {
+	var gzCatalog bytes.Buffer
+	zw := gzip.NewWriter(&gzCatalog)
+	if _, err := io.WriteString(zw, catalog); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var seenEncodings []string
+	var badGzip atomic.Bool
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenEncodings = append(seenEncodings, r.Header.Get("Accept-Encoding"))
+		mu.Unlock()
+		switch r.URL.Path {
+		case catalogSuffix:
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+			if badGzip.Load() {
+				_, _ = io.WriteString(w, "not valid gzip")
+				return
+			}
+			_, _ = w.Write(gzCatalog.Bytes())
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	defer upstream.Close()
+
+	srv, err := Start(upstream.URL, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	upstreamAddr := upstream.Listener.Addr().String()
+	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, upstreamAddr)
+	}
+	endpoint, err := srv.Register("main", dial, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.mu.Lock()
+	srv.accounts["main"].transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	srv.mu.Unlock()
+
+	rawClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+
+	// 1. fetchAvailableModels with Accept-Encoding: gzip must pass gzip
+	// upstream, decompress + rewrite the catalog, and drop Content-Encoding.
+	req1, err := http.NewRequest(http.MethodPost, endpoint+catalogSuffix, strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req1.Header.Set("Accept-Encoding", "gzip")
+	resp1, err := rawClient.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body1, err := io.ReadAll(resp1.Body)
+	resp1.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("catalog status = %d, want 200", resp1.StatusCode)
+	}
+	if enc := resp1.Header.Get("Content-Encoding"); enc != "" {
+		t.Fatalf("rewritten catalog Content-Encoding = %q, want empty", enc)
+	}
+	if !strings.Contains(string(body1), `\"enabled\":false`) && !strings.Contains(string(body1), `"enabled":false`) {
+		t.Fatalf("rewritten catalog missing disabled checkpointer: %s", body1)
+	}
+	if got := srv.AgentModels("main"); len(got) != 2 {
+		t.Fatalf("AgentModels = %+v, want 2 models", got)
+	}
+
+	// 2. Request with no Accept-Encoding must arrive upstream without
+	// cloudcode injecting Accept-Encoding: gzip.
+	req2, err := http.NewRequest(http.MethodPost, endpoint+"/v1internal:loadCodeAssist", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2, err := rawClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("loadCodeAssist status = %d, want 200", resp2.StatusCode)
+	}
+
+	// 3. Corrupt gzip catalog must fail with 502 rather than pass through.
+	badGzip.Store(true)
+	req3, err := http.NewRequest(http.MethodPost, endpoint+catalogSuffix, strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req3.Header.Set("Accept-Encoding", "gzip")
+	resp3, err := rawClient.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusBadGateway {
+		t.Fatalf("corrupt gzip catalog status = %d, want 502", resp3.StatusCode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantEncodings := []string{"gzip", "", "gzip"}
+	if len(seenEncodings) != len(wantEncodings) {
+		t.Fatalf("seenEncodings = %q, want %q", seenEncodings, wantEncodings)
+	}
+	for i := range wantEncodings {
+		if seenEncodings[i] != wantEncodings[i] {
+			t.Fatalf("seenEncodings[%d] = %q, want %q (all=%q)", i, seenEncodings[i], wantEncodings[i], seenEncodings)
+		}
 	}
 }

@@ -148,7 +148,7 @@ func recordResponse(resp *http.Response) {
 	if c.capture == nil {
 		return
 	}
-	resp.Body = &recordingBody{ReadCloser: resp.Body, pending: c.capture, status: resp.StatusCode}
+	resp.Body = newRecordingBody(resp.Body, c.capture, resp.StatusCode, resp.Header.Get("Content-Encoding"))
 }
 
 // watchModelCall reports the outcome of a tagged generation call: at

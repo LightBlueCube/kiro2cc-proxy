@@ -1,6 +1,8 @@
 package cloudcode
 
 import (
+	"bytes"
+	"compress/gzip"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,17 +20,18 @@ const sseReply = "data: {\"response\": {\"candidates\": [{\"content\": {\"parts\
 // captureServer serves one account whose upstream answers every call with
 // reply and records the Accept-Encoding it was asked for.
 func captureServer(reply string, status int, encodings *[]string) *Server {
+	return captureServerEncoded([]byte(reply), "", status, encodings)
+}
+
+func captureServerEncoded(reply []byte, encoding string, status int, encodings *[]string) *Server {
 	ap := newAccountProxy(func(session, model string, err *CallError) bool { return false })
 	ap.proxy = &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(&url.URL{Scheme: "https", Host: "upstream.test"})
-			if callOf(r.In).capture != nil {
-				r.Out.Header.Set("Accept-Encoding", "identity")
-			}
 		},
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			*encodings = append(*encodings, r.Header.Get("Accept-Encoding"))
-			resp := response("", status, []byte(reply), "")
+			resp := response("", status, reply, encoding)
 			resp.Request = r
 			return resp, nil
 		}),
@@ -86,8 +89,8 @@ func TestCaptureKeepsARequestAndItsResponse(t *testing.T) {
 	if string(got.Response) != sseReply || got.ResponseTruncated || !strings.Contains(string(got.Request), `"requestId": "agent/S1/`) {
 		t.Fatalf("bodies: request %q, response %q, truncated %v", got.Request, got.Response, got.ResponseTruncated)
 	}
-	if encodings[0] != "identity" {
-		t.Fatalf("upstream was asked for %q", encodings[0])
+	if encodings[0] != "gzip" {
+		t.Fatalf("upstream was asked for %q, want gzip preserved", encodings[0])
 	}
 }
 
@@ -141,7 +144,7 @@ func TestCaptureSkipsCallsWithoutASessionAndWhileOff(t *testing.T) {
 func TestCaptureSavesOnceWhenTheBodyIsClosedUnread(t *testing.T) {
 	var saved savedCalls
 	pending := &pendingCapture{capture: &Capture{ResponseLimit: 100, Save: saved.save}}
-	body := &recordingBody{ReadCloser: io.NopCloser(strings.NewReader("abc")), pending: pending, status: 200}
+	body := newRecordingBody(io.NopCloser(strings.NewReader("abc")), pending, 200, "")
 	if _, err := body.Read(make([]byte, 2)); err != nil {
 		t.Fatal(err)
 	}
@@ -149,5 +152,50 @@ func TestCaptureSavesOnceWhenTheBodyIsClosedUnread(t *testing.T) {
 	body.Close()
 	if len(saved.calls) != 1 || string(saved.calls[0].Response) != "ab" {
 		t.Fatalf("saved %+v", saved.calls)
+	}
+}
+
+func TestCaptureDecodesGzippedResponseWhilePassingRawBytesToAgy(t *testing.T) {
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := io.WriteString(zw, sseReply); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	compressed := gz.Bytes()
+
+	var encodings []string
+	s := captureServerEncoded(compressed, "gzip", http.StatusOK, &encodings)
+	var saved savedCalls
+	s.SetCapture(&Capture{
+		ResponseLimit: 1 << 20,
+		Begin:         func(account, session string) string { return account + "|" + session },
+		Save:          saved.save,
+	})
+
+	w := postGeneration(s, "agent/S1/1/x/1")
+	if !bytes.Equal(w.Body.Bytes(), compressed) {
+		t.Fatalf("agy did not receive untouched gzip bytes: got %d bytes, want %d", w.Body.Len(), len(compressed))
+	}
+	if got := w.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("agy Content-Encoding = %q, want gzip", got)
+	}
+	if len(saved.calls) != 1 || string(saved.calls[0].Response) != sseReply || saved.calls[0].ResponseTruncated {
+		t.Fatalf("captured = %+v", saved.calls)
+	}
+	if len(encodings) != 1 || encodings[0] != "gzip" {
+		t.Fatalf("upstream Accept-Encoding = %v, want [gzip]", encodings)
+	}
+
+	// Truncation applies to decoded plaintext while agy still receives the full gzip stream.
+	s.SetCapture(&Capture{ResponseLimit: 10, Begin: func(string, string) string { return "t" }, Save: saved.save})
+	w2 := postGeneration(s, "agent/S1/1/x/2")
+	if !bytes.Equal(w2.Body.Bytes(), compressed) {
+		t.Fatal("agy did not receive full gzip stream when capture truncates")
+	}
+	if got := saved.calls[1]; string(got.Response) != sseReply[:10] || !got.ResponseTruncated {
+		t.Fatalf("truncated gzip capture = %q truncated=%v", got.Response, got.ResponseTruncated)
 	}
 }

@@ -17,6 +17,7 @@ package cloudcode
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -152,6 +153,7 @@ func (s *Server) Register(name string, dial DialFunc, onVerification Verificatio
 	transport := &http.Transport{
 		DialContext:         dial,
 		ForceAttemptHTTP2:   true,
+		DisableCompression:  true,
 		IdleConnTimeout:     idleConnTimeout,
 		TLSHandshakeTimeout: tlsHandshakeTimeout,
 		HTTP2: &http.HTTP2Config{
@@ -173,10 +175,6 @@ func (s *Server) Register(name string, dial DialFunc, onVerification Verificatio
 			r.Out.URL.Path = strings.TrimPrefix(r.In.URL.Path, prefix)
 			r.Out.URL.RawPath = ""
 			r.SetURL(s.upstream)
-			if isCatalog(r.Out) || callOf(r.In).capture != nil {
-				// The rewrite and the capture need the body as plain text.
-				r.Out.Header.Set("Accept-Encoding", "identity")
-			}
 		},
 		Transport: transport,
 		// Generation responses are server-sent events.
@@ -340,7 +338,24 @@ func (s *Server) rewriteCatalog(account string, resp *http.Response) error {
 	if len(raw) > maxCatalogBytes {
 		return fmt.Errorf("model catalog exceeds %d bytes", maxCatalogBytes)
 	}
-	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && encoding != "identity" {
+	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	switch encoding {
+	case "", "identity":
+	case "gzip":
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return fmt.Errorf("gunzip model catalog: %w", err)
+		}
+		unzipped, err := io.ReadAll(io.LimitReader(zr, maxCatalogBytes+1))
+		_ = zr.Close()
+		if err != nil {
+			return fmt.Errorf("gunzip model catalog: %w", err)
+		}
+		if len(unzipped) > maxCatalogBytes {
+			return fmt.Errorf("decompressed model catalog exceeds %d bytes", maxCatalogBytes)
+		}
+		raw = unzipped
+	default:
 		return fmt.Errorf("model catalog arrived with Content-Encoding %q", encoding)
 	}
 	// The admin page shows the catalog; an unreadable one is only logged
@@ -363,6 +378,7 @@ func (s *Server) rewriteCatalog(account string, resp *http.Response) error {
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))
+	resp.Header.Del("Content-Encoding")
 	resp.Header.Set("Content-Length", fmt.Sprint(len(body)))
 	return nil
 }
