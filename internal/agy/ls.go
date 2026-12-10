@@ -40,7 +40,7 @@ import (
 
 const (
 	lsServicePath = "/exa.language_server_pb.LanguageServerService/"
-	lsCallTimeout = 10 * time.Second
+	lsCallTimeout = 15 * time.Second
 )
 
 var (

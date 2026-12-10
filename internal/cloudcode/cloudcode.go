@@ -48,8 +48,14 @@ const (
 
 const (
 	readHeaderTimeout   = 30 * time.Second
-	idleConnTimeout     = 90 * time.Second
-	tlsHandshakeTimeout = 30 * time.Second
+	dialTimeout         = 10 * time.Second
+	idleConnTimeout     = 60 * time.Second
+	tlsHandshakeTimeout = 15 * time.Second
+	// HTTP/2 health checks detect half-open upstream tunnels behind a
+	// loopback proxy where kernel TCP keepalive cannot see remote drops.
+	http2SendPingTimeout  = 15 * time.Second
+	http2PingTimeout      = 10 * time.Second
+	http2WriteByteTimeout = 15 * time.Second
 )
 
 // Server is the proxy shared by all accounts.
@@ -140,11 +146,18 @@ func (s *Server) Register(name, egressURL string, onVerification VerificationFun
 	if err != nil {
 		return "", fmt.Errorf("egress URL for %s: %w", name, err)
 	}
+	dialer := &net.Dialer{Timeout: dialTimeout}
 	transport := &http.Transport{
 		Proxy:               http.ProxyURL(egress),
+		DialContext:         dialer.DialContext,
 		ForceAttemptHTTP2:   true,
 		IdleConnTimeout:     idleConnTimeout,
 		TLSHandshakeTimeout: tlsHandshakeTimeout,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout:  http2SendPingTimeout,
+			PingTimeout:      http2PingTimeout,
+			WriteByteTimeout: http2WriteByteTimeout,
+		},
 	}
 	prefix := "/" + name
 	ap := &accountProxy{
