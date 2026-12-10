@@ -22,7 +22,8 @@ use super::{
         get_geo_batch, get_load_balancing_mode, get_runtime_config, get_suggestion_mode,
         get_thinking_as_text, reset_credential_state, reset_failure_count, set_auth_keys,
         set_client_token_passthrough, set_credential_disabled, set_credential_priority,
-        set_debug_logs, set_dump_kiro_body, set_ignore_health, set_load_balancing_mode,
+        set_debug_logs, set_dump_kiro_body, set_hammer_mode, set_ignore_health,
+        set_load_balancing_mode,
         set_runtime_config, set_suggestion_mode, set_thinking_as_text, update_credential,
     },
     log_handler::{download_logs, snapshot_logs, stream_logs},
@@ -49,6 +50,7 @@ pub fn create_admin_router(state: AdminState) -> Router {
             post(reset_credential_state),
         )
         .route("/routing/ignore-health", put(set_ignore_health))
+        .route("/routing/hammer-mode", put(set_hammer_mode))
         .route("/credentials/{id}/balance", get(get_credential_balance))
         .route("/credentials/{id}/models", get(get_credential_models))
         .route(

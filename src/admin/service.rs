@@ -10,7 +10,9 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::kiro::model::credentials::KiroCredentials;
-use crate::kiro::token_manager::{MultiTokenManager, UsageLimitsUnsupportedError};
+use crate::kiro::token_manager::{
+    HammerModeState, MultiTokenManager, UsageLimitsUnsupportedError,
+};
 use crate::model::throttle_log::ThrottleLogStore;
 
 use super::error::AdminServiceError;
@@ -177,6 +179,7 @@ impl AdminService {
             available: snapshot.available,
             current_id: snapshot.current_id,
             ignore_health: self.token_manager.ignore_health(),
+            hammer_mode: self.token_manager.hammer_mode(),
             credentials,
         }
     }
@@ -230,6 +233,16 @@ impl AdminService {
     /// 开关选号无视账号冷却与降级（仅运行时）
     pub fn set_ignore_health(&self, enabled: bool) {
         self.token_manager.set_ignore_health(enabled);
+    }
+
+    /// 开关或调整强制灌号模式（仅运行时）
+    pub fn set_hammer_mode(
+        &self,
+        enabled: Option<bool>,
+        switch_after_secs: Option<u64>,
+    ) -> HammerModeState {
+        self.token_manager
+            .set_hammer_mode(enabled, switch_after_secs)
     }
 
     /// 获取账号余额（带缓存）

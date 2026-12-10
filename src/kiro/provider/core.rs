@@ -76,6 +76,9 @@ pub struct KiroProvider {
     pub(crate) endpoint_registry: Arc<EndpointBucketRegistry>,
     /// 会话亲和：同一会话尽量路由到同一账号
     pub(crate) affinity: Arc<Affinity>,
+    /// 测试专用：覆盖上游请求 URL，用于本地 mock server 端到端测试重试逻辑
+    #[cfg(test)]
+    pub(crate) base_url_override: Option<String>,
 }
 
 #[allow(dead_code)] // 拆分自原 provider.rs：部分方法仅测试/预留使用
@@ -106,6 +109,8 @@ impl KiroProvider {
             failure_log_store: None,
             endpoint_registry: Arc::new(EndpointBucketRegistry::new()),
             affinity: Arc::new(Affinity::new()),
+            #[cfg(test)]
+            base_url_override: None,
         }
     }
 
@@ -213,6 +218,10 @@ impl KiroProvider {
         _credentials: &KiroCredentials,
         endpoint: &Endpoint,
     ) -> String {
+        #[cfg(test)]
+        if let Some(ref url) = self.base_url_override {
+            return url.clone();
+        }
         format!("https://{}{}", endpoint.host, self.upstream_api().path())
     }
 

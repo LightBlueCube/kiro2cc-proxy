@@ -35,7 +35,10 @@ pub(crate) use refresh::UsageLimitsUnsupportedError;
 #[cfg(test)]
 pub(crate) use refresh::{is_token_expired, is_token_expiring_soon, refresh_token};
 pub(crate) use types::QUOTA_EXHAUSTED_ALL_MARKER;
-pub use types::{CallContext, HealthDetail, ModelRestriction, MultiTokenManager, Placement};
+pub use types::{
+    CallContext, HammerModeState, HealthDetail, MAX_HAMMER_SWITCH_SECS, MIN_HAMMER_SWITCH_SECS,
+    ModelRestriction, MultiTokenManager, Placement,
+};
 pub(crate) use upstream_failures::UNHEALTHY_CONSECUTIVE;
 
 #[cfg(test)]

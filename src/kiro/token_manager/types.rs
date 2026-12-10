@@ -177,6 +177,10 @@ pub struct MultiTokenManager {
     pub(crate) soft_rpm_spill_to_lower_priority: AtomicBool,
     /// 选号是否无视账号冷却与降级（Admin API 开关）；仅运行时，不持久化，重启后关闭
     pub(crate) ignore_health: AtomicBool,
+    /// 是否开启强制灌号模式（Admin API 开关）；仅运行时，不持久化，重启后关闭
+    pub(crate) hammer_mode: AtomicBool,
+    /// 强制灌号模式下单个账号超时切换下一账号的秒数（仅运行时，默认 15s）
+    pub(crate) hammer_switch_secs: AtomicU64,
     /// 每账号并发上限（运行时可经 Admin API 热切换；0 = 不限）
     pub(crate) max_concurrency_per_credential: AtomicU32,
     /// 每账号实际可用模型缓存（账号 ID → 上游 ListAvailableModels 结果），
@@ -211,6 +215,19 @@ impl ModelSupport {
 pub(crate) const MODEL_SUPPORT_TTL: StdDuration = StdDuration::from_secs(30 * 60);
 /// 探测失败后的重试间隔（避免上游异常时每个请求都重复探测）
 pub(crate) const MODEL_SUPPORT_FAILURE_TTL: StdDuration = StdDuration::from_secs(2 * 60);
+
+/// 强制灌号模式：默认单账号超时切换秒数与合法范围
+pub const DEFAULT_HAMMER_SWITCH_SECS: u64 = 15;
+pub const MIN_HAMMER_SWITCH_SECS: u64 = 1;
+pub const MAX_HAMMER_SWITCH_SECS: u64 = 600;
+
+/// 强制灌号模式运行时状态（重启后自动关闭）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HammerModeState {
+    pub enabled: bool,
+    pub switch_after_secs: u64,
+}
 
 /// 每个账号最大 API 调用失败次数
 pub(crate) const MAX_FAILURES_PER_CREDENTIAL: u32 = 3;

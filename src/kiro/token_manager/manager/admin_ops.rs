@@ -9,7 +9,8 @@ use super::super::refresh::{
     validate_refresh_token,
 };
 use super::super::types::{
-    CredentialEntrySnapshot, ManagerSnapshot, MultiTokenManager, TOKEN_REFRESH_COOLDOWN,
+    CredentialEntrySnapshot, HammerModeState, MAX_HAMMER_SWITCH_SECS, MIN_HAMMER_SWITCH_SECS,
+    ManagerSnapshot, MultiTokenManager, TOKEN_REFRESH_COOLDOWN,
 };
 use super::super::upstream_failures::UpstreamFailures;
 use crate::kiro::model::available_models::AvailableModelsResponse;
@@ -379,6 +380,46 @@ impl MultiTokenManager {
             };
             tracing::warn!("选号{}账号冷却与降级", action);
         }
+    }
+
+    /// 强制灌号模式运行时状态（仅内存，重启后关闭）
+    pub fn hammer_mode(&self) -> HammerModeState {
+        HammerModeState {
+            enabled: self.hammer_mode.load(Ordering::Relaxed),
+            switch_after_secs: self.hammer_switch_secs.load(Ordering::Relaxed),
+        }
+    }
+
+    /// 选号是否绕过健康度冷却/降级（显式开启无视冷却，或开启强制灌号模式）
+    pub(crate) fn bypasses_health(&self) -> bool {
+        self.ignore_health() || self.hammer_mode.load(Ordering::Relaxed)
+    }
+
+    /// 开关或调整强制灌号模式（仅内存，不持久化）
+    pub fn set_hammer_mode(
+        &self,
+        enabled: Option<bool>,
+        switch_after_secs: Option<u64>,
+    ) -> HammerModeState {
+        if let Some(secs) = switch_after_secs {
+            let clamped = secs.clamp(MIN_HAMMER_SWITCH_SECS, MAX_HAMMER_SWITCH_SECS);
+            let prev_secs = self.hammer_switch_secs.swap(clamped, Ordering::Relaxed);
+            if prev_secs != clamped {
+                tracing::warn!("强制灌号切号超时已调整: {}s -> {}s", prev_secs, clamped);
+            }
+        }
+        if let Some(flag) = enabled {
+            let previous = self.hammer_mode.swap(flag, Ordering::Relaxed);
+            if previous != flag {
+                let secs = self.hammer_switch_secs.load(Ordering::Relaxed);
+                if flag {
+                    tracing::warn!("已开启强制灌号模式（单号超时 {}s 切换下一账号）", secs);
+                } else {
+                    tracing::warn!("已关闭强制灌号模式");
+                }
+            }
+        }
+        self.hammer_mode()
     }
 
     /// 按账号 id 取最新 credentials 与有效 access_token

@@ -4,7 +4,10 @@
 mod tests {
     use super::super::super::entry::{DisabledReason, HealthStatus};
     use super::super::super::probe::AccountsCoolingDown;
-    use super::super::super::types::MultiTokenManager;
+    use super::super::super::types::{
+        DEFAULT_HAMMER_SWITCH_SECS, MAX_HAMMER_SWITCH_SECS, MIN_HAMMER_SWITCH_SECS,
+        MultiTokenManager,
+    };
     use super::super::super::upstream_failures::UpstreamFailure;
     use super::super::affinity::tests::make_valid_cred;
     use super::super::multi::tests::test_error;
@@ -655,5 +658,40 @@ mod tests {
         assert!(!m.ignore_health());
         m.set_ignore_health(true);
         assert!(m.ignore_health());
+    }
+
+    #[test]
+    fn hammer_mode_defaults_and_clamps_switch_secs() {
+        let m = manager(&[0]);
+        let initial = m.hammer_mode();
+        assert!(!initial.enabled);
+        assert_eq!(initial.switch_after_secs, DEFAULT_HAMMER_SWITCH_SECS);
+
+        let updated = m.set_hammer_mode(Some(true), Some(30));
+        assert!(updated.enabled);
+        assert_eq!(updated.switch_after_secs, 30);
+
+        let clamped_low = m.set_hammer_mode(None, Some(0));
+        assert!(clamped_low.enabled);
+        assert_eq!(clamped_low.switch_after_secs, MIN_HAMMER_SWITCH_SECS);
+
+        let clamped_high = m.set_hammer_mode(Some(false), Some(9999));
+        assert!(!clamped_high.enabled);
+        assert_eq!(clamped_high.switch_after_secs, MAX_HAMMER_SWITCH_SECS);
+    }
+
+    #[tokio::test]
+    async fn hammer_mode_bypasses_cooldown_and_restores_ignore_health_when_off() {
+        let m = manager(&[0, 0]);
+        cool_down(&m, &[1, 2]);
+        cooling_wait(&m).await;
+
+        m.set_hammer_mode(Some(true), None);
+        assert!(!m.ignore_health(), "开启强灌不篡改独立的 ignore_health 开关");
+        assert!(m.acquire_context(None).await.is_ok());
+
+        m.set_hammer_mode(Some(false), None);
+        let wait = cooling_wait(&m).await;
+        assert!(wait > secs(29) && wait <= secs(30), "关闭后恢复遵守冷却");
     }
 }

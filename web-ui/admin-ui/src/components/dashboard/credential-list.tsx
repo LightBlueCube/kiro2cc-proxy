@@ -8,7 +8,12 @@ import { AccountTable } from '@/components/account-table'
 import { AccountPanelFoot } from '@/components/account-panel-foot'
 import { AccountRow } from '@/components/account-row'
 import type { AccountSortKey, SortDirection } from '@/lib/account-state'
-import type { CredentialStatusItem, BalanceResponse } from '@/types/api'
+import type {
+  CredentialStatusItem,
+  BalanceResponse,
+  HammerModeState,
+  SetHammerModeRequest,
+} from '@/types/api'
 
 interface CredentialListProps {
   allCredentials: CredentialStatusItem[]
@@ -46,6 +51,8 @@ interface CredentialListProps {
   handleBatchResetState: () => void
   ignoreHealth: boolean
   onIgnoreHealthChange: (enabled: boolean) => void
+  hammerMode: HammerModeState
+  onHammerModeChange: (req: SetHammerModeRequest) => void
   handleBatchDisable: () => void
   handleBatchDelete: () => void
   deselectAll: () => void
@@ -99,6 +106,8 @@ export function CredentialList({
   handleBatchResetState,
   ignoreHealth,
   onIgnoreHealthChange,
+  hammerMode,
+  onHammerModeChange,
   handleBatchDisable,
   handleBatchDelete,
   deselectAll,
@@ -146,6 +155,8 @@ export function CredentialList({
             dataUpdatedAt={dataUpdatedAt}
             ignoreHealth={ignoreHealth}
             onIgnoreHealthChange={onIgnoreHealthChange}
+            hammerMode={hammerMode}
+            onHammerModeChange={onHammerModeChange}
           />
 
           {allCredentials.length === 0 ? (

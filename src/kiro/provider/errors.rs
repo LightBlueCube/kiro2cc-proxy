@@ -150,6 +150,18 @@ impl KiroProvider {
         Ok(Some(guard))
     }
 
+    /// 强灌模式下的本地计数占位：跳过单账号 RPM / 并发上限拦截，仅记录实时 RPM 与在途并发
+    pub(crate) fn reserve_credential_unbounded(
+        &self,
+        credential_id: u64,
+    ) -> Option<InFlightGuard> {
+        let rpm = self.rpm_tracker.as_ref()?;
+        Some(
+            rpm.try_begin_credential_request(credential_id, LocalLimits::default())
+                .expect("LocalLimits::default() 不设上限，不会触发 LimitFull"),
+        )
+    }
+
     pub(crate) fn is_monthly_request_limit(body: &str) -> bool {
         if mentions_reason(body, "MONTHLY_REQUEST_COUNT") {
             return true;

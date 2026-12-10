@@ -7,13 +7,15 @@ use axum::{
     response::IntoResponse,
 };
 
+use crate::kiro::token_manager::{MAX_HAMMER_SWITCH_SECS, MIN_HAMMER_SWITCH_SECS};
 use crate::model::config::UpstreamApi;
 
 use super::{
     middleware::AdminState,
     types::{
-        AddCredentialRequest, SetDisabledRequest, SetIgnoreHealthRequest,
-        SetLoadBalancingModeRequest, SetPriorityRequest, SuccessResponse, UpdateCredentialRequest,
+        AddCredentialRequest, AdminErrorResponse, SetDisabledRequest, SetHammerModeRequest,
+        SetIgnoreHealthRequest, SetLoadBalancingModeRequest, SetPriorityRequest, SuccessResponse,
+        UpdateCredentialRequest,
     },
 };
 
@@ -97,6 +99,39 @@ pub async fn set_ignore_health(
         "已{}无视账号冷却与降级",
         action
     )))
+}
+
+/// PUT /api/admin/routing/hammer-mode
+/// 开关或调整强制灌号模式（仅运行时，重启后关闭）
+pub async fn set_hammer_mode(
+    State(state): State<AdminState>,
+    Json(payload): Json<SetHammerModeRequest>,
+) -> impl IntoResponse {
+    if payload.enabled.is_none() && payload.switch_after_secs.is_none() {
+        let error = AdminErrorResponse::invalid_request("至少需指定 enabled 或 switchAfterSecs");
+        return (axum::http::StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    if let Some(secs) = payload.switch_after_secs
+        && !(MIN_HAMMER_SWITCH_SECS..=MAX_HAMMER_SWITCH_SECS).contains(&secs)
+    {
+        let error = AdminErrorResponse::invalid_request(format!(
+            "switchAfterSecs 须在 {MIN_HAMMER_SWITCH_SECS}..={MAX_HAMMER_SWITCH_SECS} 秒范围内"
+        ));
+        return (axum::http::StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+
+    let current = state
+        .service
+        .set_hammer_mode(payload.enabled, payload.switch_after_secs);
+    let message = match payload.enabled {
+        Some(true) => format!(
+            "已开启强制灌号（单号超时 {} 秒切换）",
+            current.switch_after_secs
+        ),
+        Some(false) => "已关闭强制灌号".to_string(),
+        None => format!("强制灌号切号超时已设为 {} 秒", current.switch_after_secs),
+    };
+    Json(SuccessResponse::new(message)).into_response()
 }
 
 /// GET /api/admin/credentials/:id/balance
@@ -963,6 +998,81 @@ mod tests {
         let proxy_url = json["proxyUrl"].as_str().map(str::to_string);
         assert_eq!(port, 8080);
         assert_eq!(proxy_url, None);
+    }
+
+    #[tokio::test]
+    async fn test_set_hammer_mode_handler_validation_and_updates() {
+        let tm = std::sync::Arc::new(
+            crate::kiro::token_manager::MultiTokenManager::new(
+                crate::model::config::Config::default(),
+                vec![],
+                None,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let service = super::super::service::AdminService::new(tm);
+        let state = AdminState::new(
+            std::sync::Arc::new(parking_lot::RwLock::new("secret".to_string())),
+            service,
+        );
+
+        // 两个字段均缺省：400
+        let resp = set_hammer_mode(
+            State(state.clone()),
+            Json(SetHammerModeRequest {
+                enabled: None,
+                switch_after_secs: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        // 秒数越界：400
+        for invalid in [0, MAX_HAMMER_SWITCH_SECS + 1] {
+            let resp = set_hammer_mode(
+                State(state.clone()),
+                Json(SetHammerModeRequest {
+                    enabled: None,
+                    switch_after_secs: Some(invalid),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        }
+
+        // 正常开启并调整切号秒数：200，且反映在凭据快照中
+        let resp = set_hammer_mode(
+            State(state.clone()),
+            Json(SetHammerModeRequest {
+                enabled: Some(true),
+                switch_after_secs: Some(25),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let status = state.service.get_all_credentials();
+        assert!(status.hammer_mode.enabled);
+        assert_eq!(status.hammer_mode.switch_after_secs, 25);
+
+        // 单独关闭：保留秒数
+        let resp = set_hammer_mode(
+            State(state.clone()),
+            Json(SetHammerModeRequest {
+                enabled: Some(false),
+                switch_after_secs: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let status = state.service.get_all_credentials();
+        assert!(!status.hammer_mode.enabled);
+        assert_eq!(status.hammer_mode.switch_after_secs, 25);
     }
 }
 

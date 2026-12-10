@@ -16,7 +16,7 @@ import { FailureLogPage } from '@/components/failure-log-page'
 import { SettingsPanel } from '@/components/settings-panel'
 import { LogViewerPage } from '@/components/log-viewer-page'
 import { DocsPage } from '@/components/docs-page'
-import { useCredentials, useApiKeys, useDeleteCredential, useResetFailure, useResetState, useSetDisabled, useSetIgnoreHealth, useRpm, useDailyUsage, useServerInfo } from '@/hooks/use-credentials'
+import { useCredentials, useApiKeys, useDeleteCredential, useResetFailure, useResetState, useSetDisabled, useSetIgnoreHealth, useSetHammerMode, useRpm, useDailyUsage, useServerInfo } from '@/hooks/use-credentials'
 import { useTheme } from '@/hooks/use-theme'
 import type { CustomRange } from '@/components/daily-shared'
 import { DailyStatsPage, type RangeKey } from '@/components/daily-stats-page'
@@ -35,7 +35,7 @@ import {
   type AccountSortKey,
   type SortDirection,
 } from '@/lib/account-state'
-import type { ApiKeyItem } from '@/types/api'
+import type { ApiKeyItem, HammerModeState, SetHammerModeRequest } from '@/types/api'
 import { Sidebar } from '@/components/dashboard/sidebar'
 import { CredentialList } from '@/components/dashboard/credential-list'
 import { type VerifyResult } from '@/components/batch-verify-dialog'
@@ -43,6 +43,8 @@ import { DashboardDialogs } from '@/components/dashboard/dialogs'
 import { DashboardHeadMetrics } from '@/components/dashboard/head-metrics'
 import { useBalanceFetcher } from '@/components/dashboard/use-balance-fetcher'
 import { ACCOUNT_SORT_STORAGE_KEY, ACCOUNT_SORT_STORAGE_KEY_DIR, CREDITS_DELTA_MIN_BASE, formatLocalDate, SIDEBAR_COLLAPSED_STORAGE_KEY, SIDEBAR_TRANSITION_MS, readStoredSidebarCollapsed } from '@/components/dashboard/panel-constants'
+
+const DEFAULT_HAMMER_MODE: HammerModeState = { enabled: false, switchAfterSecs: 15 }
 
 interface DashboardProps {
   onLogout: () => void
@@ -119,6 +121,7 @@ export function Dashboard({ onLogout }: DashboardProps) {
   const { mutateAsync: resetFailure } = useResetFailure()
   const { mutateAsync: resetState } = useResetState()
   const { mutate: setIgnoreHealth } = useSetIgnoreHealth()
+  const { mutate: setHammerMode } = useSetHammerMode()
   const { mutateAsync: setDisabled } = useSetDisabled()
   const { data: dailyUsageData } = useDailyUsage()
   // 余额拉取逻辑群（缓存清理 / 首次拉取 / 返回刷新 / 切 tab 刷新 / 新增账号拉取 / 积分重算）
@@ -475,6 +478,15 @@ export function Dashboard({ onLogout }: DashboardProps) {
   // 选号无视账号冷却与降级（仅后端本次运行有效）
   const handleIgnoreHealthChange = (enabled: boolean) => {
     setIgnoreHealth(enabled, {
+      onSuccess: res => toast.success(res.message),
+      onError: err =>
+        toast.error(t('credentials.toastOpFailed', { message: extractErrorMessage(err) })),
+    })
+  }
+
+  // 强制灌号模式开关与切号超时（仅后端本次运行有效）
+  const handleHammerModeChange = (req: SetHammerModeRequest) => {
+    setHammerMode(req, {
       onSuccess: res => toast.success(res.message),
       onError: err =>
         toast.error(t('credentials.toastOpFailed', { message: extractErrorMessage(err) })),
@@ -877,6 +889,8 @@ export function Dashboard({ onLogout }: DashboardProps) {
           handleBatchResetState={handleBatchResetState}
           ignoreHealth={data?.ignoreHealth ?? false}
           onIgnoreHealthChange={handleIgnoreHealthChange}
+          hammerMode={data?.hammerMode ?? DEFAULT_HAMMER_MODE}
+          onHammerModeChange={handleHammerModeChange}
           handleBatchDisable={handleBatchDisable}
           handleBatchDelete={handleBatchDelete}
           deselectAll={deselectAll}

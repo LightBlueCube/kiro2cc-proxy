@@ -17,6 +17,8 @@ pub struct CredentialsStatusResponse {
     pub current_id: u64,
     /// 选号是否无视账号冷却与降级（仅运行时，重启后关闭）
     pub ignore_health: bool,
+    /// 强制灌号模式（仅运行时，重启后关闭）
+    pub hammer_mode: crate::kiro::token_manager::HammerModeState,
     /// 各账号状态列表
     pub credentials: Vec<CredentialStatusItem>,
 }
@@ -388,6 +390,14 @@ pub struct SetLoadBalancingModeRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SetIgnoreHealthRequest {
     pub enabled: bool,
+}
+
+/// 设置强制灌号模式的请求（可仅传开关或仅传切号超时秒数）
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetHammerModeRequest {
+    pub enabled: Option<bool>,
+    pub switch_after_secs: Option<u64>,
 }
 
 /// Suggestion Mode 放行开关查询响应

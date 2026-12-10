@@ -785,4 +785,272 @@ mod tests {
         );
         assert_eq!(rejected.client_message(), "Input is too long.");
     }
+
+    // -------- 强制灌号模式（端到端本地 mock server）--------
+
+    fn hammer_cred(id: u64, token: &str) -> KiroCredentials {
+        let mut creds = KiroCredentials::default();
+        creds.id = Some(id);
+        creds.access_token = Some(token.to_string());
+        creds.refresh_token = Some("r".repeat(150));
+        creds.expires_at = Some((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339());
+        creds
+    }
+
+    fn hammer_request_body() -> String {
+        serde_json::json!({
+            "conversationState": {
+                "conversationId": "conv-hammer-test",
+                "history": [],
+                "currentMessage": {
+                    "userInputMessage": {
+                        "content": "hi",
+                        "modelId": "claude-sonnet-4.5",
+                        "origin": "AI_EDITOR",
+                        "userInputMessageContext": {}
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    async fn spawn_mock_upstream<F>(handler: F) -> String
+    where
+        F: Fn(http::HeaderMap) -> (http::StatusCode, String) + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        let app = axum::Router::new().route(
+            "/v1/responses",
+            axum::routing::post(move |headers: http::HeaderMap| {
+                let handler = Arc::clone(&handler);
+                async move { handler(headers) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/v1/responses")
+    }
+
+    fn create_hammer_provider(
+        mut config: Config,
+        creds: Vec<KiroCredentials>,
+        mock_url: String,
+    ) -> (
+        KiroProvider,
+        Arc<MultiTokenManager>,
+        Arc<crate::model::throttle_log::ThrottleLogStore>,
+    ) {
+        config.region = "us-east-1".to_string();
+        let tm = Arc::new(MultiTokenManager::new(config, creds, None, None, false).unwrap());
+        let rpm = Arc::new(crate::model::rpm::RpmTracker::new());
+        let throttle_log = Arc::new(crate::model::throttle_log::ThrottleLogStore::empty(
+            std::env::temp_dir().join("hammer-test-throttle.json"),
+        ));
+        let mut provider = KiroProvider::new(Arc::clone(&tm))
+            .with_rpm_tracker(rpm)
+            .with_throttle_log_store(Arc::clone(&throttle_log));
+        provider.base_url_override = Some(mock_url);
+        (provider, tm, throttle_log)
+    }
+
+    #[tokio::test]
+    async fn test_hammer_mode_retries_429_without_delay_limit_or_cooldown() {
+        let seen_tokens = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen_attempts = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let tokens_cb = Arc::clone(&seen_tokens);
+        let attempts_cb = Arc::clone(&seen_attempts);
+
+        let url = spawn_mock_upstream(move |headers| {
+            let auth = headers
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let attempt = headers
+                .get("x-amzn-kiro-attempt")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let mut list = tokens_cb.lock();
+            list.push(auth);
+            attempts_cb.lock().push(attempt);
+            if list.len() <= 10 {
+                (http::StatusCode::TOO_MANY_REQUESTS, r#"{"message":"throttled"}"#.to_string())
+            } else {
+                (http::StatusCode::OK, "ok".to_string())
+            }
+        })
+        .await;
+
+        let mut config = Config::default();
+        // 极低本地 RPM 硬上限（2 RPM），验证强灌模式绕过拦截
+        config.max_rpm_per_credential = 2;
+        let (provider, tm, throttle_log) = create_hammer_provider(
+            config,
+            vec![hammer_cred(1, "tok-1"), hammer_cred(2, "tok-2")],
+            url,
+        );
+        tm.set_hammer_mode(Some(true), Some(15));
+
+        let started = std::time::Instant::now();
+        let resp = provider
+            .call_api_with_retry(&hammer_request_body(), false, false, &[])
+            .await
+            .unwrap();
+
+        assert_eq!(resp.credential_id, 1);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "零延迟重试 11 次应在 2s 内完成，实际 {:?}",
+            started.elapsed()
+        );
+        let tokens = seen_tokens.lock().clone();
+        assert_eq!(tokens.len(), 11);
+        assert!(tokens.iter().all(|t| t == "Bearer tok-1"), "未超时应始终粘在账号 #1");
+        assert!(
+            seen_attempts
+                .lock()
+                .iter()
+                .all(|a| matches!(a.as_str(), "1;max=3" | "2;max=3" | "3;max=3")),
+            "强灌请求头 attempt 应夹紧在 1..=3: {:?}",
+            *seen_attempts.lock()
+        );
+        // 强灌期间不计入账号健康度冷却，且限流日志每轮仅记 1 条
+        let snap = tm.snapshot();
+        assert_eq!(
+            snap.entries[0].health_status,
+            crate::kiro::token_manager::HealthStatus::Healthy
+        );
+        assert_eq!(throttle_log.get_paged(1, 1, 50).total, 1);
+    }
+
+    #[tokio::test]
+    async fn test_hammer_mode_switches_account_after_timeout_and_loops() {
+        let seen_tokens = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let saw_second = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tokens_cb = Arc::clone(&seen_tokens);
+        let saw_second_cb = Arc::clone(&saw_second);
+
+        let url = spawn_mock_upstream(move |headers| {
+            let auth = headers
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            tokens_cb.lock().push(auth.clone());
+            if auth == "Bearer tok-2" {
+                saw_second_cb.store(true, std::sync::atomic::Ordering::Relaxed);
+                return (
+                    http::StatusCode::TOO_MANY_REQUESTS,
+                    r#"{"message":"throttled-2"}"#.to_string(),
+                );
+            }
+            // 回绕再次轮到账号 #1 时成功
+            if auth == "Bearer tok-1"
+                && saw_second_cb.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return (http::StatusCode::OK, "ok-after-loop".to_string());
+            }
+            (
+                http::StatusCode::TOO_MANY_REQUESTS,
+                r#"{"message":"throttled-1"}"#.to_string(),
+            )
+        })
+        .await;
+
+        let (provider, tm, _) = create_hammer_provider(
+            Config::default(),
+            vec![hammer_cred(1, "tok-1"), hammer_cred(2, "tok-2")],
+            url,
+        );
+        tm.set_hammer_mode(Some(true), Some(1));
+
+        let resp = provider
+            .call_api_with_retry(&hammer_request_body(), false, false, &[])
+            .await
+            .unwrap();
+        assert_eq!(resp.credential_id, 1);
+
+        let tokens = seen_tokens.lock().clone();
+        let first_idx_tok2 = tokens.iter().position(|t| t == "Bearer tok-2").unwrap();
+        let last_idx_tok2 = tokens.iter().rposition(|t| t == "Bearer tok-2").unwrap();
+        assert!(first_idx_tok2 >= 2, "切号前应在 #1 多次重试: {tokens:?}");
+        assert!(
+            last_idx_tok2 > first_idx_tok2,
+            "切到 #2 后也应多次重试直到超时再回绕: {tokens:?}"
+        );
+        assert_eq!(tokens.last().unwrap(), "Bearer tok-1");
+    }
+
+    #[tokio::test]
+    async fn test_hammer_mode_does_not_pin_on_401_or_all_disabled() {
+        let url = spawn_mock_upstream(move |headers| {
+            let auth = headers
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if auth == "Bearer tok-1" {
+                (http::StatusCode::UNAUTHORIZED, "unauthorized".to_string())
+            } else {
+                (http::StatusCode::OK, "ok".to_string())
+            }
+        })
+        .await;
+
+        let (provider, tm, _) = create_hammer_provider(
+            Config::default(),
+            vec![hammer_cred(1, "tok-1"), hammer_cred(2, "tok-2")],
+            url,
+        );
+        tm.set_hammer_mode(Some(true), Some(15));
+
+        let resp = provider
+            .call_api_with_retry(&hammer_request_body(), false, false, &[])
+            .await
+            .unwrap();
+        assert_eq!(resp.credential_id, 2, "遇到 401 应立即切号，不死磕");
+
+        // 禁用所有账号：强灌开启时必须立刻返回 Err，不能死循环
+        tm.set_disabled(1, true).await.unwrap();
+        tm.set_disabled(2, true).await.unwrap();
+        let err = provider
+            .call_api_with_retry(&hammer_request_body(), false, false, &[])
+            .await;
+        assert!(err.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_hammer_mode_stops_when_disabled_mid_flight() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let tm_holder: Arc<parking_lot::Mutex<Option<Arc<MultiTokenManager>>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let tm_cb = Arc::clone(&tm_holder);
+
+        let url = spawn_mock_upstream(move |_| {
+            let n = hits_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n == 12
+                && let Some(tm) = tm_cb.lock().as_ref()
+            {
+                tm.set_hammer_mode(Some(false), None);
+            }
+            (http::StatusCode::TOO_MANY_REQUESTS, "throttled".to_string())
+        })
+        .await;
+
+        let (provider, tm, _) =
+            create_hammer_provider(Config::default(), vec![hammer_cred(1, "tok-1")], url);
+        *tm_holder.lock() = Some(Arc::clone(&tm));
+        tm.set_hammer_mode(Some(true), Some(60));
+
+        let err = provider
+            .call_api_with_retry(&hammer_request_body(), false, false, &[])
+            .await;
+        assert!(err.is_err(), "中途关闭开关应立即退出重试并返回 429");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 12);
+    }
 }

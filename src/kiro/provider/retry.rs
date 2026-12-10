@@ -3,10 +3,11 @@ use std::time::Duration;
 
 use tokio::time::{Instant, sleep, sleep_until};
 
+use crate::kiro::affinity::RouteKeys;
 use crate::kiro::create_response::to_create_response_request;
 use crate::kiro::endpoint::{BUCKET_THROTTLE_DURATION, Endpoint, EndpointName, UpstreamApi};
 use crate::kiro::model::credentials::KiroCredentials;
-use crate::kiro::token_manager::{AccountError, AccountsCoolingDown};
+use crate::kiro::token_manager::{AccountError, AccountsCoolingDown, CallContext};
 use crate::model::throttle_log::ThrottleContext;
 
 use super::SignatureRepair;
@@ -172,6 +173,25 @@ mod tests {
     }
 }
 
+/// 强制灌号模式下当前粘住的账号及其计时与汇总计数
+struct HammerPin {
+    ctx: CallContext,
+    started_at: Instant,
+    throttled_attempts: u32,
+    throttle_logged: bool,
+}
+
+impl HammerPin {
+    fn new(ctx: CallContext) -> Self {
+        Self {
+            ctx,
+            started_at: Instant::now(),
+            throttled_attempts: 0,
+            throttle_logged: false,
+        }
+    }
+}
+
 impl KiroProvider {
     /// 账号可用的端点中提供当前上游 API 的部分（保持账号配置的顺序）
     fn api_endpoints(&self, credentials: &KiroCredentials) -> Vec<Endpoint> {
@@ -184,10 +204,20 @@ impl KiroProvider {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn select_endpoint(
         &self,
         credentials: &KiroCredentials,
         attempt: usize,
+    ) -> Option<Endpoint> {
+        self.select_endpoint_with_bypass(credentials, attempt, false)
+    }
+
+    fn select_endpoint_with_bypass(
+        &self,
+        credentials: &KiroCredentials,
+        attempt: usize,
+        ignore_bucket_throttle: bool,
     ) -> Option<Endpoint> {
         let endpoints = self.api_endpoints(credentials);
         if endpoints.is_empty() {
@@ -196,6 +226,9 @@ impl KiroProvider {
         let len = endpoints.len();
         // 起点 attempt 偏移（attempt % len），轮询保证单账号内多次 attempt 走不同端点
         let start = attempt % len;
+        if ignore_bucket_throttle {
+            return Some(endpoints[start].clone());
+        }
         for i in 0..len {
             let candidate = &endpoints[(start + i) % len];
             if !self
@@ -206,6 +239,95 @@ impl KiroProvider {
             }
         }
         None
+    }
+
+    /// 强制灌号模式的选号：优先避开本轮已超时的账号；
+    /// 若全池都已灌过一轮，清空避让列表重新循环（多账号时避免连续选中刚超时的账号）。
+    async fn acquire_hammer_context(
+        &self,
+        model: Option<&str>,
+        bound_ids: &[u64],
+        route_keys: Option<&RouteKeys>,
+        avoid_ids: &mut Vec<u64>,
+    ) -> anyhow::Result<CallContext> {
+        let preferred = route_keys.and_then(|keys| self.affinity.preferred(keys));
+        let (mut ctx, mut placement) = self
+            .token_manager
+            .acquire_for_request(model, bound_ids, preferred, avoid_ids, &[])
+            .await?;
+
+        if avoid_ids.contains(&ctx.id) {
+            let just_timed_out = avoid_ids.last().copied();
+            let can_avoid_repeat = avoid_ids.len() > 1 && just_timed_out == Some(ctx.id);
+            avoid_ids.clear();
+            if can_avoid_repeat {
+                avoid_ids.push(ctx.id);
+                if let Ok(next) = self
+                    .token_manager
+                    .acquire_for_request(model, bound_ids, preferred, avoid_ids, &[])
+                    .await
+                {
+                    (ctx, placement) = next;
+                }
+            }
+        }
+
+        if let Some(keys) = route_keys {
+            self.affinity.on_routed(keys, ctx.id, placement);
+        }
+        Ok(ctx)
+    }
+
+    /// 强制灌号收到 429 时的处理：零延迟粘号重试，超 `switch_after` 秒后切号。
+    /// 返回 `true` 表示当前账号已超时并应释放粘号。
+    fn on_hammer_429(
+        &self,
+        pin: &mut HammerPin,
+        route: &super::UpstreamRoute,
+        status: reqwest::StatusCode,
+        body: &str,
+        switch_after: Duration,
+        switch_after_secs: u64,
+    ) -> bool {
+        let cred_id = route.credential_id;
+        pin.throttled_attempts += 1;
+        if !pin.throttle_logged {
+            pin.throttle_logged = true;
+            self.record_throttle_log(route, "api", status.as_u16(), body);
+            tracing::info!(
+                credential_id = cred_id,
+                switch_after_secs,
+                "强制灌号：账号 #{} 收到 429，开始零延迟高频重试（超时 {}s 换号）",
+                cred_id,
+                switch_after_secs
+            );
+        }
+
+        let elapsed = pin.started_at.elapsed();
+        if elapsed >= switch_after {
+            tracing::warn!(
+                credential_id = cred_id,
+                attempts = pin.throttled_attempts,
+                elapsed_secs = format_args!("{:.1}", elapsed.as_secs_f64()),
+                "强制灌号超时切换下一账号：账号 #{} 累计 429 {} 次（耗时 {:.1}s >= {}s）: {} {}",
+                cred_id,
+                pin.throttled_attempts,
+                elapsed.as_secs_f64(),
+                switch_after_secs,
+                status,
+                body
+            );
+            self.token_manager.report_throttled_for_rotation(cred_id);
+            return true;
+        }
+
+        tracing::debug!(
+            credential_id = cred_id,
+            attempts = pin.throttled_attempts,
+            elapsed_ms = elapsed.as_millis() as u64,
+            "强制灌号继续重试同一账号（429）"
+        );
+        false
     }
 
     /// 内部方法：带重试逻辑的 API 调用
@@ -263,76 +385,115 @@ impl KiroProvider {
         let mut backoff: Option<Duration> = None;
         // 本次请求内重回已限流账号的次数，决定限流退避档位
         let mut throttle_rehits = 0;
+        // 强制灌号模式当前粘住的账号（开启时复用，超时/换号/关闭开关时释放）
+        let mut hammer_pin: Option<HammerPin> = None;
+        // 强灌模式下连续未发往上游的本地失败次数，防止全池配置缺失时无 IO 死循环
+        let mut local_failures: usize = 0;
 
         for attempt in 0.. {
-            if attempt >= attempt_limit {
-                break;
+            let hammer = self.token_manager.hammer_mode();
+            let hammering = hammer.enabled;
+            let hammer_switch_after = Duration::from_secs(hammer.switch_after_secs);
+
+            if !hammering {
+                hammer_pin = None;
+                if attempt >= attempt_limit {
+                    break;
+                }
             }
             if let Some(delay) = backoff.take() {
                 sleep(delay).await;
             }
-            // 获取调用上下文（优先路由到会话亲和的账号）
-            let preferred = route_keys
-                .as_ref()
-                .and_then(|keys| self.affinity.preferred(keys));
-            // 新会话（无有效绑定）不绑到 RPM 软上限已满的账号；已绑定会话只受硬上限约束
-            let is_new_session = route_keys
-                .as_ref()
-                .is_none_or(|keys| !self.affinity.is_bound(&keys.conversation));
-            let soft_full = if is_new_session {
-                self.soft_rpm_full_credentials()
-            } else {
-                Vec::new()
-            };
-            let ctx = match self
-                .token_manager
-                .acquire_for_request(
-                    model.as_deref(),
-                    bound_ids,
-                    preferred,
-                    &throttled_in_request,
-                    &soft_full,
-                )
-                .await
-            {
-                Ok((ctx, placement)) => {
-                    if let Some(keys) = &route_keys {
-                        self.affinity.on_routed(keys, ctx.id, placement);
-                    }
-                    ctx
+
+            // 选号或复用强灌粘住的账号
+            let mut acquired_ctx = None;
+            if hammering {
+                if let Some(pin) = hammer_pin.as_ref()
+                    && !self.token_manager.is_credential_enabled(pin.ctx.id)
+                {
+                    hammer_pin = None;
                 }
-                Err(e) => {
-                    // 候选账号全部冷却：与本地限额共用排队截止时刻，等到最早一个账号可以试探再选号；
-                    // 截止前等不到就直接返回，由 handler 按剩余等待时长回 429。等待不占重试次数
-                    if let Some(cooling) = e.downcast_ref::<AccountsCoolingDown>() {
-                        let deadline = *queue_deadline
-                            .get_or_insert_with(|| Instant::now() + LOCAL_LIMIT_QUEUE);
-                        let probe_at = Instant::now() + cooling.retry_after();
-                        if probe_at > deadline {
-                            return Err(e);
+                if hammer_pin.is_none() {
+                    let ctx = self
+                        .acquire_hammer_context(
+                            model.as_deref(),
+                            bound_ids,
+                            route_keys.as_ref(),
+                            &mut throttled_in_request,
+                        )
+                        .await?;
+                    hammer_pin = Some(HammerPin::new(ctx));
+                }
+            } else {
+                // 获取调用上下文（优先路由到会话亲和的账号）
+                let preferred = route_keys
+                    .as_ref()
+                    .and_then(|keys| self.affinity.preferred(keys));
+                // 新会话（无有效绑定）不绑到 RPM 软上限已满的账号；已绑定会话只受硬上限约束
+                let is_new_session = route_keys
+                    .as_ref()
+                    .is_none_or(|keys| !self.affinity.is_bound(&keys.conversation));
+                let soft_full = if is_new_session {
+                    self.soft_rpm_full_credentials()
+                } else {
+                    Vec::new()
+                };
+                match self
+                    .token_manager
+                    .acquire_for_request(
+                        model.as_deref(),
+                        bound_ids,
+                        preferred,
+                        &throttled_in_request,
+                        &soft_full,
+                    )
+                    .await
+                {
+                    Ok((ctx, placement)) => {
+                        if let Some(keys) = &route_keys {
+                            self.affinity.on_routed(keys, ctx.id, placement);
                         }
-                        sleep_until(probe_at).await;
-                        attempt_limit += 1;
+                        acquired_ctx = Some(ctx);
+                    }
+                    Err(e) => {
+                        // 候选账号全部冷却：与本地限额共用排队截止时刻，等到最早一个账号可以试探再选号；
+                        // 截止前等不到就直接返回，由 handler 按剩余等待时长回 429。等待不占重试次数
+                        if let Some(cooling) = e.downcast_ref::<AccountsCoolingDown>() {
+                            let deadline = *queue_deadline
+                                .get_or_insert_with(|| Instant::now() + LOCAL_LIMIT_QUEUE);
+                            let probe_at = Instant::now() + cooling.retry_after();
+                            if probe_at > deadline {
+                                return Err(e);
+                            }
+                            sleep_until(probe_at).await;
+                            attempt_limit += 1;
+                            continue;
+                        }
+                        last_error = Some(e);
                         continue;
                     }
-                    last_error = Some(e);
-                    continue;
                 }
+            }
+
+            let ctx = match (&hammer_pin, &acquired_ctx) {
+                (Some(pin), _) => &pin.ctx,
+                (None, Some(ctx)) => ctx,
+                (None, None) => unreachable!("选号分支必定产出 ctx 或提前退出"),
             };
+            let cred_id = ctx.id;
 
             // 换到本次请求内未限流的账号立即发送；只有重回被上游限流的账号（没有别的可换）才退避
-            if upstream_throttled.contains(&ctx.id) {
+            if !hammering && upstream_throttled.contains(&cred_id) {
                 sleep(Self::throttle_delay(throttle_rehits)).await;
                 throttle_rehits += 1;
             }
 
-            // 选择下一个可用端点（单账号内轮询，跳过被封禁桶）
-            let endpoint = match self.select_endpoint(&ctx.credentials, attempt) {
+            // 选择下一个可用端点（单账号内轮询；强灌模式下忽略 30s 桶封禁）
+            let endpoint = match self.select_endpoint_with_bypass(&ctx.credentials, attempt, hammering)
+            {
                 Some(e) => e,
                 None => {
-                    // 4 桶全封：该账号本次请求内已无可用端点。
-                    // 登记避让后继续重试其它账号，仅在所有账号都走到这一步时才失败，
-                    // 避免多账号池里因单账号端点全封而直接返回 502。
+                    // 4 桶全封或无支持当前 API 的端点：避让并尝试其它账号
                     let endpoints: Vec<EndpointName> = self
                         .api_endpoints(&ctx.credentials)
                         .iter()
@@ -345,24 +506,32 @@ impl KiroProvider {
                         .join(", ");
                     tracing::info!(
                         "[ENDPOINT] credential={} 端点全封（{}），避让并尝试其它账号",
-                        ctx.id,
+                        cred_id,
                         ids
                     );
-                    push_unique(&mut throttled_in_request, ctx.id);
-                    push_unique(&mut upstream_throttled, ctx.id);
+                    push_unique(&mut throttled_in_request, cred_id);
+                    push_unique(&mut upstream_throttled, cred_id);
                     throttled = true;
-                    last_error = Some(anyhow::anyhow!(
+                    let err = anyhow::anyhow!(
                         "All endpoints throttled for credential {} (tried: [{}])",
-                        ctx.id,
+                        cred_id,
                         ids
-                    ));
+                    );
+                    if hammering {
+                        hammer_pin = None;
+                        local_failures += 1;
+                        if local_failures >= effective_pool.max(1) {
+                            return Err(err);
+                        }
+                    }
+                    last_error = Some(err);
                     // 所有候选账号都已端点全封时，下一轮只能重回已限流账号，届时先退避等桶解封
                     continue;
                 }
             };
             tracing::debug!(
                 "[ENDPOINT] credential={} attempt={} selected={:?} host={}",
-                ctx.id,
+                cred_id,
                 attempt + 1,
                 endpoint.name,
                 endpoint.host
@@ -371,22 +540,35 @@ impl KiroProvider {
             let url = self.base_url_for(&ctx.credentials, &endpoint);
             let current_body = signature_repair.body.as_deref().unwrap_or(request_body);
             let kiro_body = Self::rewrite_profile_arn(current_body, &ctx.credentials);
+            // 强灌模式下将请求头中的 attempt 夹紧在 1..=MAX_RETRIES_PER_CREDENTIAL，避免发出反常的大序号
+            let header_attempt = if hammering {
+                attempt % MAX_RETRIES_PER_CREDENTIAL
+            } else {
+                attempt
+            };
             // 签名删改、亲和、模型提取都基于 GenerateAssistantResponse 请求体；CreateResponse 在发送前才翻译
             let prepared = match self.upstream_api() {
                 UpstreamApi::GenerateAssistantResponse => self
-                    .build_headers(&ctx, &kiro_body, attempt, &endpoint)
+                    .build_headers(ctx, &kiro_body, header_attempt, &endpoint)
                     .map(|headers| (headers, kiro_body)),
                 UpstreamApi::CreateResponse => {
                     let agent_mode = Self::extract_agent_task_type_from_request(&kiro_body);
                     // 翻译失败是请求体本身的问题，换号重试结果不变
                     let request = to_create_response_request(&kiro_body, agent_mode)?;
-                    self.build_create_response_headers(&ctx, &request, attempt, &endpoint)
+                    self.build_create_response_headers(ctx, &request, header_attempt, &endpoint)
                         .map(|headers| (headers, request.body))
                 }
             };
             let (headers, effective_body) = match prepared {
                 Ok(prepared) => prepared,
                 Err(e) => {
+                    if hammering {
+                        hammer_pin = None;
+                        local_failures += 1;
+                        if local_failures >= effective_pool.max(1) {
+                            return Err(e);
+                        }
+                    }
                     last_error = Some(e);
                     continue;
                 }
@@ -396,53 +578,65 @@ impl KiroProvider {
             let client = match self.client_for(&ctx.credentials, use_long_timeout) {
                 Ok(c) => c,
                 Err(e) => {
+                    if hammering {
+                        hammer_pin = None;
+                        push_unique(&mut throttled_in_request, cred_id);
+                        local_failures += 1;
+                        if local_failures >= effective_pool.max(1) {
+                            return Err(e);
+                        }
+                    }
                     last_error = Some(e);
                     continue;
                 }
             };
+            local_failures = 0;
 
-            // 本地限额（每账号 RPM / 并发）：还有别的账号可换就换，否则排队。
-            // 名额从发出起占用到响应体发完（成功时随 ApiResponse 交给 handler）；先于并发
-            // permit 占用，排队期间不占槛位
-            let can_switch = !small_pool && !throttled_in_request.contains(&ctx.id);
-            let reserved = match self.reserve_credential(ctx.id, None).await {
-                Err(_) if !can_switch => {
-                    let deadline =
-                        *queue_deadline.get_or_insert_with(|| Instant::now() + LOCAL_LIMIT_QUEUE);
-                    self.reserve_credential(ctx.id, Some(deadline)).await
-                }
-                reserved => reserved,
-            };
-            let credential_in_flight = match reserved {
-                Ok(guard) => guard,
-                Err(full) => {
-                    throttled = true;
-                    tracing::info!(
-                        "[LOCAL-LIMIT] credential={} {}，{}",
-                        ctx.id,
-                        full,
-                        if can_switch {
-                            "换下一账号"
-                        } else {
-                            "排队超时"
-                        }
-                    );
-                    self.token_manager.report_throttled_for_rotation(ctx.id);
-                    // 本地限额满不是上游限流，不动亲和绑定：本次溢出到其它账号即可
-                    push_unique(&mut throttled_in_request, ctx.id);
-                    last_error = Some(anyhow::anyhow!("账号 {} 本地限额：{}", ctx.id, full));
-                    if can_switch {
-                        continue;
+            // 本地限额（每账号 RPM / 并发）：强灌模式绕过拦截（仍计实时 RPM/并发）；
+            // 普通模式还有别的账号可换就换，否则排队。
+            let credential_in_flight = if hammering {
+                self.reserve_credential_unbounded(cred_id)
+            } else {
+                let can_switch = !small_pool && !throttled_in_request.contains(&cred_id);
+                let reserved = match self.reserve_credential(cred_id, None).await {
+                    Err(_) if !can_switch => {
+                        let deadline =
+                            *queue_deadline.get_or_insert_with(|| Instant::now() + LOCAL_LIMIT_QUEUE);
+                        self.reserve_credential(cred_id, Some(deadline)).await
                     }
-                    // 没有别的账号可换，且已排队到截止时刻
-                    break;
+                    reserved => reserved,
+                };
+                match reserved {
+                    Ok(guard) => guard,
+                    Err(full) => {
+                        throttled = true;
+                        tracing::info!(
+                            "[LOCAL-LIMIT] credential={} {}，{}",
+                            cred_id,
+                            full,
+                            if can_switch {
+                                "换下一账号"
+                            } else {
+                                "排队超时"
+                            }
+                        );
+                        self.token_manager.report_throttled_for_rotation(cred_id);
+                        // 本地限额满不是上游限流，不动亲和绑定：本次溢出到其它账号即可
+                        push_unique(&mut throttled_in_request, cred_id);
+                        last_error = Some(anyhow::anyhow!("账号 {} 本地限额：{}", cred_id, full));
+                        if can_switch {
+                            continue;
+                        }
+                        // 没有别的账号可换，且已排队到截止时刻
+                        break;
+                    }
                 }
             };
 
             // 全局与单账号并发 permit：只覆盖本轮发送到拿到响应头，随本轮作用域结束释放。
             // 所有退避都在下一轮开头进行，等待期间不占槛位
             let _global_permit = self.concurrency_limit.acquire().await?;
-            let _cred_permit = self.semaphore_for(ctx.id).acquire_owned().await?;
+            let _cred_permit = self.semaphore_for(cred_id).acquire_owned().await?;
 
             // 请求体可能含敏感上下文，禁止整包入日志，只记录 URL 与长度（cr-result C6）
             tracing::debug!(
@@ -467,18 +661,23 @@ impl KiroProvider {
                         e
                     );
                     // 拿不到响应（账号代理失效、连接失败、超时等）：计入连续失败，满 3 次冷却；本请求内换号
+                    hammer_pin = None;
                     self.token_manager
-                        .report_unreachable(ctx.id, AccountError::new(None, &format!("{e:#}")));
-                    push_unique(&mut throttled_in_request, ctx.id);
+                        .report_unreachable(cred_id, AccountError::new(None, &format!("{e:#}")));
+                    push_unique(&mut throttled_in_request, cred_id);
                     last_error = Some(e);
-                    backoff = (attempt + 1 < attempt_limit).then(|| Self::retry_delay(attempt));
+                    backoff = if hammering {
+                        Some(Self::retry_delay(attempt.min(3)))
+                    } else {
+                        (attempt + 1 < attempt_limit).then(|| Self::retry_delay(attempt))
+                    };
                     continue;
                 }
             };
 
             let status = response.status();
             let route = super::UpstreamRoute {
-                credential_id: ctx.id,
+                credential_id: cred_id,
                 endpoint: endpoint.name,
                 route_keys: route_keys.clone(),
                 model: model.clone(),
@@ -487,12 +686,26 @@ impl KiroProvider {
 
             // 成功响应
             if status.is_success() {
+                if let Some(pin) = hammer_pin.take()
+                    && pin.throttled_attempts > 0
+                {
+                    let elapsed = pin.started_at.elapsed().as_secs_f64();
+                    tracing::info!(
+                        credential_id = cred_id,
+                        throttled_attempts = pin.throttled_attempts,
+                        elapsed_secs = format_args!("{:.1}", elapsed),
+                        "强制灌号成功：账号 #{} 历经 {} 次 429 后成功（耗时 {:.1}s）",
+                        cred_id,
+                        pin.throttled_attempts,
+                        elapsed
+                    );
+                }
                 // 亲和绑定的限流计数要等响应完整产出才清零（UpstreamFeedback::completed）：
                 // 响应头 200 后流中途仍可能被限流
-                self.token_manager.report_success(ctx.id);
+                self.token_manager.report_success(cred_id);
                 return Ok(super::ApiResponse {
                     response,
-                    credential_id: ctx.id,
+                    credential_id: cred_id,
                     signature_repair: signature_repair.finish(),
                     credential_in_flight,
                     route,
@@ -512,7 +725,8 @@ impl KiroProvider {
                     body
                 );
 
-                let has_available = self.token_manager.report_quota_exhausted(ctx.id);
+                hammer_pin = None;
+                let has_available = self.token_manager.report_quota_exhausted(cred_id);
                 if !has_available {
                     // 全局无可用账号：必须走 describe_unavailable 产出带
                     // QUOTA_EXHAUSTED_ALL_MARKER 的文案，否则这条错误串在
@@ -546,9 +760,10 @@ impl KiroProvider {
                         body
                     );
                     // 确定性配置缺陷：首即禁用（ProfileArnMissing），不做失败计数
-                    let has_available = self.token_manager.report_profile_arn_missing(ctx.id);
+                    hammer_pin = None;
+                    let has_available = self.token_manager.report_profile_arn_missing(cred_id);
                     if let Some(ref store) = self.failure_log_store {
-                        store.record(ctx.id, "api", status.as_u16(), &body);
+                        store.record(cred_id, "api", status.as_u16(), &body);
                     }
                     if !has_available {
                         anyhow::bail!(
@@ -598,12 +813,13 @@ impl KiroProvider {
                     body
                 );
 
+                hammer_pin = None;
                 let has_available = self
                     .token_manager
-                    .report_failure(ctx.id, AccountError::new(Some(status.as_u16()), &body));
-                push_unique(&mut throttled_in_request, ctx.id);
+                    .report_failure(cred_id, AccountError::new(Some(status.as_u16()), &body));
+                push_unique(&mut throttled_in_request, cred_id);
                 if let Some(ref store) = self.failure_log_store {
-                    store.record(ctx.id, "api", status.as_u16(), &body);
+                    store.record(cred_id, "api", status.as_u16(), &body);
                 }
                 if !has_available {
                     anyhow::bail!(
@@ -623,9 +839,33 @@ impl KiroProvider {
                 continue;
             }
 
-            // 429 Too Many Requests - 限流：账号与端点桶记账，下一轮避开该账号
-            // （没有别的账号可换时，下一轮开头先退避再重回）
+            // 429 Too Many Requests - 强灌模式零延迟粘号重试（超时换号）；
+            // 普通模式账号与端点桶记账，下一轮避开该账号（没有别的可换时退避重回）
             if status.as_u16() == 429 {
+                throttled = true;
+                last_error = Some(anyhow::anyhow!(
+                    "{} API 请求失败: {} {}",
+                    api_type,
+                    status,
+                    body
+                ));
+                if hammering {
+                    let timed_out = hammer_pin.as_mut().is_some_and(|pin| {
+                        self.on_hammer_429(
+                            pin,
+                            &route,
+                            status,
+                            &body,
+                            hammer_switch_after,
+                            hammer.switch_after_secs,
+                        )
+                    });
+                    if timed_out {
+                        push_unique(&mut throttled_in_request, cred_id);
+                        hammer_pin = None;
+                    }
+                    continue;
+                }
                 tracing::warn!(
                     "API 请求失败（上游限流，{}重试，尝试 {}/{}）: {} {}",
                     if small_pool {
@@ -639,20 +879,13 @@ impl KiroProvider {
                     body
                 );
                 self.note_upstream_throttle(&route, "api", status.as_u16(), &body);
-                push_unique(&mut throttled_in_request, ctx.id);
-                push_unique(&mut upstream_throttled, ctx.id);
-                throttled = true;
-                last_error = Some(anyhow::anyhow!(
-                    "{} API 请求失败: {} {}",
-                    api_type,
-                    status,
-                    body
-                ));
+                push_unique(&mut throttled_in_request, cred_id);
+                push_unique(&mut upstream_throttled, cred_id);
                 continue;
             }
 
             // 408/5xx - 瞬态上游错误：重试但不禁用或切换账号
-            // （避免 502 high load 等瞬态错误把所有账号锁死）
+            // （避免 502 high load 等瞬态错误把所有账号锁死；强灌模式下超时仍切号）
             if status.as_u16() == 408 || status.is_server_error() {
                 tracing::warn!(
                     "API 请求失败（上游瞬态错误，尝试 {}/{}）: {} {}",
@@ -667,7 +900,25 @@ impl KiroProvider {
                     status,
                     body
                 ));
-                backoff = (attempt + 1 < attempt_limit).then(|| Self::retry_delay(attempt));
+                if hammering {
+                    if let Some(pin) = hammer_pin.as_ref()
+                        && pin.started_at.elapsed() >= hammer_switch_after
+                    {
+                        tracing::warn!(
+                            credential_id = cred_id,
+                            elapsed_secs = format_args!("{:.1}", pin.started_at.elapsed().as_secs_f64()),
+                            "强制灌号遇上游 {} 超时（{:.1}s >= {}s），切换下一账号",
+                            status,
+                            pin.started_at.elapsed().as_secs_f64(),
+                            hammer.switch_after_secs
+                        );
+                        push_unique(&mut throttled_in_request, cred_id);
+                        hammer_pin = None;
+                    }
+                    backoff = Some(Self::retry_delay(attempt.min(3)));
+                } else {
+                    backoff = (attempt + 1 < attempt_limit).then(|| Self::retry_delay(attempt));
+                }
                 continue;
             }
 
@@ -690,7 +941,17 @@ impl KiroProvider {
                 status,
                 body
             ));
-            backoff = (attempt + 1 < attempt_limit).then(|| Self::retry_delay(attempt));
+            if hammering {
+                if let Some(pin) = hammer_pin.as_ref()
+                    && pin.started_at.elapsed() >= hammer_switch_after
+                {
+                    push_unique(&mut throttled_in_request, cred_id);
+                    hammer_pin = None;
+                }
+                backoff = Some(Self::retry_delay(attempt.min(3)));
+            } else {
+                backoff = (attempt + 1 < attempt_limit).then(|| Self::retry_delay(attempt));
+            }
         }
 
         // 所有重试都失败
@@ -709,6 +970,37 @@ impl KiroProvider {
             ));
         }
         Err(last_error)
+    }
+
+    /// 写入限流日志（含实时 RPM / 在途并发上下文）
+    fn record_throttle_log(
+        &self,
+        route: &super::UpstreamRoute,
+        request_type: &str,
+        status_code: u16,
+        body: &str,
+    ) {
+        let Some(store) = &self.throttle_log_store else {
+            return;
+        };
+        let id = route.credential_id;
+        let context = ThrottleContext {
+            credential_rpm: self.rpm_tracker.as_ref().map(|rpm| rpm.credential_rpm(id)),
+            credential_in_flight: self
+                .rpm_tracker
+                .as_ref()
+                .map(|rpm| rpm.credential_in_flight(id)),
+            attempt: Some(route.attempt),
+            model: route.model.clone(),
+        };
+        store.record(
+            id,
+            request_type,
+            status_code,
+            body,
+            Some(route.endpoint.as_str()),
+            context,
+        );
     }
 
     /// 上游限流记账：账号限流计数与轮转偏移、端点桶封禁、会话亲和限流计数、限流日志
@@ -730,25 +1022,7 @@ impl KiroProvider {
         if let Some(keys) = &route.route_keys {
             self.affinity.on_upstream_throttled(&keys.conversation, id);
         }
-        if let Some(store) = &self.throttle_log_store {
-            let context = ThrottleContext {
-                credential_rpm: self.rpm_tracker.as_ref().map(|rpm| rpm.credential_rpm(id)),
-                credential_in_flight: self
-                    .rpm_tracker
-                    .as_ref()
-                    .map(|rpm| rpm.credential_in_flight(id)),
-                attempt: Some(route.attempt),
-                model: route.model.clone(),
-            };
-            store.record(
-                id,
-                request_type,
-                status_code,
-                body,
-                Some(route.endpoint.as_str()),
-                context,
-            );
-        }
+        self.record_throttle_log(route, request_type, status_code, body);
     }
 
     /// 流中途收到限流帧（响应头已是 200，无法再换号重试）：与 HTTP 429 同样记账，

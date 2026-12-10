@@ -1,4 +1,16 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
+/** 强制灌号模式运行时状态（重启后自动关闭） */
+export interface HammerModeState {
+  enabled: boolean
+  switchAfterSecs: number
+}
+
+/** 设置强制灌号模式请求（可仅传开关或仅传切号超时秒数） */
+export interface SetHammerModeRequest {
+  enabled?: boolean
+  switchAfterSecs?: number
+}
+
 // 凭据状态响应
 export interface CredentialsStatusResponse {
   total: number
@@ -6,6 +18,8 @@ export interface CredentialsStatusResponse {
   currentId: number
   /** 选号是否无视账号冷却与降级（仅运行时，后端重启后关闭） */
   ignoreHealth: boolean
+  /** 强制灌号模式（仅运行时，后端重启后关闭） */
+  hammerMode: HammerModeState
   credentials: CredentialStatusItem[]
 }
 

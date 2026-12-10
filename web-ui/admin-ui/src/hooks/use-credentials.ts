@@ -7,6 +7,7 @@ import {
   resetCredentialFailure,
   resetCredentialState,
   setIgnoreHealth,
+  setHammerMode,
   getCredentialBalance,
   addCredential,
   deleteCredential,
@@ -49,7 +50,13 @@ import {
   getCredentialModels,
   getChangelog,
 } from '@/api/credentials'
-import type { AddCredentialRequest, UpdateCredentialRequest, CreateApiKeyRequest, UpdateApiKeyRequest } from '@/types/api'
+import type {
+  AddCredentialRequest,
+  SetHammerModeRequest,
+  UpdateCredentialRequest,
+  CreateApiKeyRequest,
+  UpdateApiKeyRequest,
+} from '@/types/api'
 
 // 查询凭据列表
 export function useCredentials() {
@@ -137,6 +144,17 @@ export function useSetIgnoreHealth() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: (enabled: boolean) => setIgnoreHealth(enabled),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['credentials'] })
+    },
+  })
+}
+
+// 开关或调整强制灌号模式
+export function useSetHammerMode() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (req: SetHammerModeRequest) => setHammerMode(req),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['credentials'] })
     },

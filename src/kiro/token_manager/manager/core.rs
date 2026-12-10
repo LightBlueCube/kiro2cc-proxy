@@ -3,7 +3,9 @@ use super::super::entry::{CredentialEntry, DisabledReason, HealthStatus};
 use super::super::probe::AccountsCoolingDown;
 use super::super::refresh::{is_token_expired, is_token_expiring_soon, refresh_token};
 use super::super::trial::{self, TrialLease};
-use super::super::types::{CallContext, MultiTokenManager, Placement, TOKEN_REFRESH_COOLDOWN};
+use super::super::types::{
+    CallContext, DEFAULT_HAMMER_SWITCH_SECS, MultiTokenManager, Placement, TOKEN_REFRESH_COOLDOWN,
+};
 use super::super::upstream_failures::UpstreamFailures;
 
 use crate::http_client::ProxyConfig;
@@ -162,6 +164,8 @@ impl MultiTokenManager {
             soft_rpm_per_credential: AtomicU32::new(soft_rpm),
             soft_rpm_spill_to_lower_priority: AtomicBool::new(soft_rpm_spill),
             ignore_health: AtomicBool::new(false),
+            hammer_mode: AtomicBool::new(false),
+            hammer_switch_secs: AtomicU64::new(DEFAULT_HAMMER_SWITCH_SECS),
             max_concurrency_per_credential: AtomicU32::new(max_concurrency),
             model_support: Mutex::new(HashMap::new()),
             model_support_refresh_lock: TokioMutex::new(()),
@@ -269,6 +273,14 @@ impl MultiTokenManager {
             .collect()
     }
 
+    /// 指定账号是否仍存在且未禁用（强灌粘号前快速校验，外部手动禁用时立即松开）
+    pub fn is_credential_enabled(&self, id: u64) -> bool {
+        self.entries
+            .lock()
+            .iter()
+            .any(|e| e.id == id && !e.disabled)
+    }
+
     /// 本次可选的账号集合（负载均衡在其中挑选）
     ///
     /// 先按禁用、白名单、订阅等级、模型可用性硬性过滤，再优先取健康状态不为 Unhealthy、
@@ -309,12 +321,12 @@ impl MultiTokenManager {
         // 按账号实际可用模型过滤（探测结果未知时不排除，详见 prefer_model_supporters）
         let available = self.prefer_model_supporters(available, model);
 
-        let ignore_health = self.ignore_health();
+        let bypass_health = self.bypasses_health();
         let cooling = |e: &CredentialEntry| {
-            !ignore_health && Self::compute_health_at(e, now) == HealthStatus::Unhealthy
+            !bypass_health && Self::compute_health_at(e, now) == HealthStatus::Unhealthy
         };
         let trial_busy =
-            |e: &CredentialEntry| !ignore_health && e.awaiting_verification && e.trial.is_busy(now);
+            |e: &CredentialEntry| !bypass_health && e.awaiting_verification && e.trial.is_busy(now);
         let preferred: Vec<_> = available
             .iter()
             .filter(|e| !cooling(e) && !Self::model_restricted_at(e, model, now) && !trial_busy(e))
@@ -357,7 +369,7 @@ impl MultiTokenManager {
         id: u64,
         now: Instant,
     ) -> Option<TrialLease> {
-        if self.ignore_health() {
+        if self.bypasses_health() {
             return None;
         }
         let entry = entries.iter_mut().find(|e| e.id == id)?;
@@ -407,9 +419,9 @@ impl MultiTokenManager {
         // 降级账号相当于优先级 +0.5：同优先级内最后被选中，仍先于下一优先级
         // （待验证账号不降档：否则总有别的账号排在前面，永远等不到验证；
         // 无视健康开关开启时降级也不降档）
-        let ignore_health = self.ignore_health();
+        let bypass_health = self.bypasses_health();
         let degraded = |e: &CredentialEntry| {
-            !ignore_health && Self::compute_health_at(e, now) == HealthStatus::Degraded
+            !bypass_health && Self::compute_health_at(e, now) == HealthStatus::Degraded
         };
 
         let mode = self.load_balancing_mode.lock().clone();

@@ -6,6 +6,7 @@ import type {
   BalanceResponse,
   SuccessResponse,
   SetDisabledRequest,
+  SetHammerModeRequest,
   SetPriorityRequest,
   AddCredentialRequest,
   AddCredentialResponse,
@@ -94,6 +95,14 @@ export async function setIgnoreHealth(
   enabled: boolean
 ): Promise<SuccessResponse> {
   const { data } = await api.put<SuccessResponse>('/routing/ignore-health', { enabled })
+  return data
+}
+
+// 开关或调整强制灌号模式（仅运行时，后端重启后关闭）
+export async function setHammerMode(
+  req: SetHammerModeRequest
+): Promise<SuccessResponse> {
+  const { data } = await api.put<SuccessResponse>('/routing/hammer-mode', req)
   return data
 }
 
