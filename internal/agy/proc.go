@@ -29,10 +29,14 @@ import (
 //   - agy exits when its stdin closes.
 
 const (
-	initTimeout      = 30 * time.Second
-	sessionOpTimeout = 20 * time.Second
-	killGrace        = 750 * time.Millisecond
-	stderrTailBytes  = 8 << 10
+	initTimeout = 30 * time.Second
+	// sessionStartTimeout gives session/new and session/resume|load enough
+	// headroom above lower-layer proxy dial, TLS, and HTTP/2 write timeouts
+	// when starting a worker over a jittery proxy node.
+	sessionStartTimeout = 40 * time.Second
+	sessionOpTimeout    = 20 * time.Second
+	killGrace           = 750 * time.Millisecond
+	stderrTailBytes     = 8 << 10
 )
 
 // ProcConfig describes one agy acp process.
@@ -349,7 +353,7 @@ func (p *Proc) killWorker(sessionID string) bool {
 
 // NewSession creates a session and returns its id and the model catalog.
 func (p *Proc) NewSession(ctx context.Context, spec SessionSpec) (string, []ModelInfo, error) {
-	ctx, cancel := context.WithTimeout(ctx, sessionOpTimeout)
+	ctx, cancel := context.WithTimeout(ctx, sessionStartTimeout)
 	defer cancel()
 	var result struct {
 		SessionID string `json:"sessionId"`
@@ -379,7 +383,7 @@ func (p *Proc) HasSession(sessionID string) bool {
 // must check that the session's conversation store exists, because load of
 // an unknown id yields an empty session.
 func (p *Proc) ReopenSession(ctx context.Context, sessionID string, spec SessionSpec) error {
-	ctx, cancel := context.WithTimeout(ctx, sessionOpTimeout)
+	ctx, cancel := context.WithTimeout(ctx, sessionStartTimeout)
 	defer cancel()
 	params := sessionParams(sessionID, spec)
 	if p.canResume {

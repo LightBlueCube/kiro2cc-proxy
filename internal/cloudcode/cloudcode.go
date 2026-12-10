@@ -47,9 +47,15 @@ const (
 )
 
 const (
-	readHeaderTimeout   = 30 * time.Second
-	idleConnTimeout     = 90 * time.Second
-	tlsHandshakeTimeout = 30 * time.Second
+	readHeaderTimeout     = 30 * time.Second
+	dialTimeout           = 10 * time.Second
+	idleConnTimeout       = 90 * time.Second
+	tlsHandshakeTimeout   = 15 * time.Second
+	http2WriteByteTimeout = 15 * time.Second
+	// maxReplayableBody caps buffering non-generation request bodies so Go's
+	// HTTP/2 transport can retry unprocessed streams after GOAWAY or
+	// REFUSED_STREAM via Request.GetBody.
+	maxReplayableBody = 1 << 20
 )
 
 // Server is the proxy shared by all accounts.
@@ -140,11 +146,16 @@ func (s *Server) Register(name, egressURL string, onVerification VerificationFun
 	if err != nil {
 		return "", fmt.Errorf("egress URL for %s: %w", name, err)
 	}
+	dialer := &net.Dialer{Timeout: dialTimeout}
 	transport := &http.Transport{
 		Proxy:               http.ProxyURL(egress),
+		DialContext:         dialer.DialContext,
 		ForceAttemptHTTP2:   true,
 		IdleConnTimeout:     idleConnTimeout,
 		TLSHandshakeTimeout: tlsHandshakeTimeout,
+		HTTP2: &http.HTTP2Config{
+			WriteByteTimeout: http2WriteByteTimeout,
+		},
 	}
 	prefix := "/" + name
 	ap := &accountProxy{
@@ -258,8 +269,58 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	} else if err := bufferReplayableBody(r); err != nil {
+		if r.Context().Err() == nil {
+			s.log.Warn("cloud code request unreadable", "account", name, "path", r.URL.Path, "err", err)
+			http.Error(w, "request body unreadable", http.StatusBadRequest)
+		}
+		return
 	}
 	ap.proxy.ServeHTTP(w, r)
+}
+
+// setReplayableBody attaches raw as both Body and GetBody so Go's HTTP/2
+// transport can retry the request if the server rejects it unprocessed with
+// GOAWAY or REFUSED_STREAM.
+func setReplayableBody(r *http.Request, raw []byte) {
+	r.ContentLength = int64(len(raw))
+	r.TransferEncoding = nil
+	if len(raw) == 0 {
+		r.Body = http.NoBody
+		r.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	r.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(raw)), nil
+	}
+}
+
+// bufferReplayableBody buffers small non-generation request bodies up to
+// maxReplayableBody so HTTP/2 GOAWAY retries work; oversized bodies stay
+// streamed without GetBody.
+func bufferReplayableBody(r *http.Request) error {
+	if r.Body == nil || r.Body == http.NoBody || r.GetBody != nil {
+		return nil
+	}
+	if r.ContentLength > maxReplayableBody {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxReplayableBody+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxReplayableBody {
+		orig := r.Body
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(raw), orig), orig}
+		return nil
+	}
+	r.Body.Close()
+	setReplayableBody(r, raw)
+	return nil
 }
 
 func isCatalog(r *http.Request) bool {

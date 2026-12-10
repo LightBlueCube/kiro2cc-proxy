@@ -33,9 +33,9 @@ import (
 )
 
 const (
-	dialTimeout = 30 * time.Second
+	dialTimeout = 15 * time.Second
 	// headTimeout bounds reading a CONNECT request or an upstream reply.
-	headTimeout = 30 * time.Second
+	headTimeout = 15 * time.Second
 	// recentHosts is how many distinct hosts an account's stats keep.
 	recentHosts = 20
 )
@@ -158,6 +158,8 @@ func (s *Server) SetRoute(name string, route Route) {
 	}
 	a.route = route
 	a.stats.Route = describe(route)
+	a.stats.LastError = ""
+	a.stats.LastErrorAt = time.Time{}
 	tunnels := s.takeStaleTunnels(a)
 	s.mu.Unlock()
 	closeAll(tunnels)

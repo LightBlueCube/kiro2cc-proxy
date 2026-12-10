@@ -1025,3 +1025,131 @@ func TestAuthRecheckCancelledByRunExit(t *testing.T) {
 		t.Fatalf("active rechecks after Run exit = %d, want 0", activeAfter)
 	}
 }
+
+func TestAcquireRefreshSerializesSameAccountAndCapsConcurrency(t *testing.T) {
+	m := NewMonitor(MonitorConfig{})
+	bg := context.Background()
+
+	// Same account: second caller waits until the first releases, without
+	// consuming a second global semaphore slot.
+	relA1, err := m.acquireRefresh(bg, "a")
+	if err != nil {
+		t.Fatalf("acquire a #1: %v", err)
+	}
+	if len(m.refreshSem) != 1 {
+		t.Fatalf("sem len = %d, want 1", len(m.refreshSem))
+	}
+
+	cancelCtx, cancel := context.WithCancel(bg)
+	waitErr := make(chan error, 1)
+	go func() {
+		rel, err := m.acquireRefresh(cancelCtx, "a")
+		if rel != nil {
+			rel()
+		}
+		waitErr <- err
+	}()
+	// Wait briefly to confirm the second caller does not take a second slot.
+	time.Sleep(20 * time.Millisecond)
+	if len(m.refreshSem) != 1 {
+		t.Fatalf("waiting duplicate account took extra sem slot: len = %d", len(m.refreshSem))
+	}
+	cancel()
+	if err := <-waitErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled duplicate wait = %v, want context.Canceled", err)
+	}
+
+	// Fill remaining global slots with distinct accounts.
+	releases := []func(){relA1}
+	for i := 1; i < maxConcurrentRefreshes; i++ {
+		id := string(rune('a' + i))
+		rel, err := m.acquireRefresh(bg, id)
+		if err != nil {
+			t.Fatalf("acquire %s: %v", id, err)
+		}
+		releases = append(releases, rel)
+	}
+
+	// One more distinct account must block on refreshSem and honor ctx timeout
+	// without leaving a stale refreshing entry behind.
+	shortCtx, shortCancel := context.WithTimeout(bg, 30*time.Millisecond)
+	defer shortCancel()
+	if rel, err := m.acquireRefresh(shortCtx, "overflow"); !errors.Is(err, context.DeadlineExceeded) {
+		if rel != nil {
+			rel()
+		}
+		t.Fatalf("overflow acquire = %v, want context.DeadlineExceeded", err)
+	}
+	m.mu.Lock()
+	_, leaked := m.refreshing["overflow"]
+	m.mu.Unlock()
+	if leaked {
+		t.Fatal("overflow account stayed marked refreshing after timeout")
+	}
+
+	// Releasing one slot allows the overflow account to proceed immediately.
+	releases[0]()
+	relOverflow, err := m.acquireRefresh(bg, "overflow")
+	if err != nil {
+		t.Fatalf("acquire overflow after release: %v", err)
+	}
+	relOverflow()
+	for _, rel := range releases[1:] {
+		rel()
+	}
+}
+
+// TestRefreshAllowsDistinctAccountsConcurrently verifies that a slow account
+// opening a session does not block another account's Refresh.
+func TestRefreshAllowsDistinctAccountsConcurrently(t *testing.T) {
+	dir := t.TempDir()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st, err := store.Open(filepath.Join(dir, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	p, err := pool.New(pool.Config{Bin: os.Args[0], TurnsPerAccount: 1, Log: log, Accounts: []pool.AccountConfig{
+		{Name: "slow", Home: filepath.Join(dir, "slow"), Env: []string{agytest.EnvRun + "=1", "FAKE_AGY_OPEN_DELAY=600ms"}},
+		{Name: "fast", Home: filepath.Join(dir, "fast"), Env: []string{agytest.EnvRun + "=1"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+
+	m := NewMonitor(MonitorConfig{Store: st, Pool: p, Profile: gateway.IdleProfile(), OnSample: NewAttributor(st, log).Attribute, Log: log})
+	slow, fast := p.Account("slow"), p.Account("fast")
+
+	slowDone := make(chan error, 1)
+	go func() {
+		_, err := m.Refresh(context.Background(), slow)
+		slowDone <- err
+	}()
+
+	// Wait until slow has claimed its refresh slot.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		m.mu.Lock()
+		_, slowStarted := m.refreshing[slow.ID()]
+		m.mu.Unlock()
+		if slowStarted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("slow refresh did not start in time")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// fast must complete well before slow's 600ms session/new delay finishes.
+	fastCtx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	if _, err := m.Refresh(fastCtx, fast); err != nil {
+		t.Fatalf("fast refresh blocked by slow account: %v", err)
+	}
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow refresh failed: %v", err)
+	}
+}

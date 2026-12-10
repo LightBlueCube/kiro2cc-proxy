@@ -161,8 +161,12 @@ func TestRoutes(t *testing.T) {
 		t.Fatalf("stats = %+v", st)
 	}
 
-	// Upstream proxy with credentials.
+	// Upstream proxy with credentials. Changing the route clears the stale
+	// LastError from the previous route.
 	s.SetRoute("main", Route{Proxy: "http://user:pass@" + upstream.addr})
+	if st, _ := s.Stats("main"); st.LastError != "" || !st.LastErrorAt.IsZero() {
+		t.Fatalf("stale error kept after SetRoute: %+v", st)
+	}
 	conn, reader, status := dialVia(t, proxyURL, target)
 	if status != http.StatusOK {
 		t.Fatalf("via upstream = %d", status)

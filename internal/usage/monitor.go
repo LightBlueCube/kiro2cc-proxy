@@ -21,6 +21,10 @@ const sampleEvery = 5 * time.Minute
 const (
 	sampleTimeout      = 30 * time.Second
 	authRecheckTimeout = time.Minute
+	// maxConcurrentRefreshes caps how many distinct accounts Refresh may
+	// run at once, isolating healthy accounts from slow nodes while
+	// bounding process fan-out during bulk refresh.
+	maxConcurrentRefreshes = 3
 )
 
 // authRetryBackoff is the wait before each background sign-in recheck probe
@@ -64,13 +68,17 @@ type authRecheckJob struct {
 type Monitor struct {
 	cfg MonitorConfig
 
-	refreshMu sync.Mutex // one Refresh at a time
+	// refreshSem bounds concurrent refreshes across distinct accounts.
+	refreshSem chan struct{}
 	// sampleMu orders samples and their attribution: concurrent ones
 	// would settle the same drop twice.
 	sampleMu sync.Mutex
 
 	mu     sync.Mutex
 	latest map[string]AccountQuota
+	// refreshing maps each account with an in-flight refresh to a channel
+	// closed when that refresh finishes.
+	refreshing map[string]chan struct{}
 	// settles holds by account the timer of SettleSoon.
 	settles map[string]*time.Timer
 	// rechecks holds by account the active background auth recheck loop.
@@ -81,10 +89,12 @@ type Monitor struct {
 
 func NewMonitor(cfg MonitorConfig) *Monitor {
 	return &Monitor{
-		cfg:      cfg,
-		latest:   map[string]AccountQuota{},
-		settles:  map[string]*time.Timer{},
-		rechecks: map[string]authRecheckJob{},
+		cfg:        cfg,
+		refreshSem: make(chan struct{}, maxConcurrentRefreshes),
+		latest:     map[string]AccountQuota{},
+		refreshing: map[string]chan struct{}{},
+		settles:    map[string]*time.Timer{},
+		rechecks:   map[string]authRecheckJob{},
 	}
 }
 
@@ -357,9 +367,63 @@ func (m *Monitor) TryRefresh(ctx context.Context, account *pool.Account) (Accoun
 	return q, err
 }
 
+// acquireRefresh serializes refreshes for the same account while allowing up to
+// maxConcurrentRefreshes distinct accounts to run concurrently. Waiting honors
+// ctx cancellation so queued callers do not outlive their deadline.
+func (m *Monitor) acquireRefresh(ctx context.Context, accountID string) (func(), error) {
+	var done chan struct{}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		m.mu.Lock()
+		busy := m.refreshing[accountID]
+		if busy == nil {
+			done = make(chan struct{})
+			m.refreshing[accountID] = done
+			m.mu.Unlock()
+			break
+		}
+		m.mu.Unlock()
+		select {
+		case <-busy:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	releaseAccount := func() {
+		m.mu.Lock()
+		delete(m.refreshing, accountID)
+		m.mu.Unlock()
+		close(done)
+	}
+
+	if err := ctx.Err(); err != nil {
+		releaseAccount()
+		return nil, err
+	}
+	select {
+	case m.refreshSem <- struct{}{}:
+	case <-ctx.Done():
+		releaseAccount()
+		return nil, ctx.Err()
+	}
+
+	return func() {
+		<-m.refreshSem
+		releaseAccount()
+	}, nil
+}
+
 func (m *Monitor) tryRefresh(ctx context.Context, account *pool.Account, mode cooldownSyncMode, forceProbe bool) (AccountQuota, bool, error) {
-	m.refreshMu.Lock()
-	defer m.refreshMu.Unlock()
+	release, err := m.acquireRefresh(ctx, account.ID())
+	if err != nil {
+		m.fail(account, err)
+		q, _ := m.Latest(account.ID())
+		return q, false, err
+	}
+	defer release()
 	proc, err := account.Proc(ctx, m.cfg.Profile)
 	probe := ""
 	var models []agy.ModelInfo

@@ -1,7 +1,6 @@
 package cloudcode
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -109,7 +108,7 @@ func (s *Server) withSession(account string, r *http.Request) (*http.Request, er
 	if err != nil {
 		return nil, err
 	}
-	r.Body = io.NopCloser(bytes.NewReader(raw))
+	setReplayableBody(r, raw)
 
 	var body struct {
 		RequestID string `json:"requestId"`
