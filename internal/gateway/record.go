@@ -77,12 +77,12 @@ type Record struct {
 	Effort string
 	// QuotaGroup is the quota group the serving account charged.
 	QuotaGroup string
-	// Account (the account ID), AccountName, and Mode are empty when no
-	// attempt started.
+	// Account (the account ID) and AccountName are empty when no account
+	// was selected for the request; Mode is empty when no turn started.
 	Account     string
 	AccountName string
-	// SessionID is the ACP session that served the request, empty when no
-	// attempt started.
+	// SessionID is the ACP session the request used or tried to resume,
+	// empty when no session was involved.
 	SessionID string
 	Mode      Mode
 	// ReplayReason is set when Mode is ModeReplay.

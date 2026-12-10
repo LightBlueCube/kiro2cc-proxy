@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,22 @@ import (
 
 func cancelledFailure() *attemptFailure {
 	return &attemptFailure{err: &conv.Error{Kind: conv.ErrCancelled, Message: "client disconnected"}}
+}
+
+func (g *Gateway) accountDisplayName(id string) string {
+	if account := g.pool.Account(id); account != nil {
+		return account.Name()
+	}
+	return ""
+}
+
+func (g *Gateway) cancelledOn(accountID, sessionID string) *attemptFailure {
+	return &attemptFailure{
+		err:         &conv.Error{Kind: conv.ErrCancelled, Message: "client disconnected"},
+		account:     accountID,
+		accountName: g.accountDisplayName(accountID),
+		sessionID:   sessionID,
+	}
 }
 
 // start plans the attempt and returns a running turn:
@@ -58,9 +75,11 @@ func (g *Gateway) start(ctx context.Context, r *run) (*activeTurn, *attemptFailu
 				g.cancelParked(ctx, snap.Account, snap.SessionID)
 			}
 			if ctx.Err() != nil {
-				return nil, cancelledFailure()
+				return nil, g.cancelledOn(snap.Account, snap.SessionID)
 			}
-			return nil, g.accountFailure(snap.Account, acctErr)
+			failure := g.accountFailure(snap.Account, acctErr)
+			failure.sessionID = snap.SessionID
+			return nil, failure
 		}
 		if snap.ToolsKey != toolsKey(r.req.Tools) {
 			// A new session on the same account: only a failure moves a
@@ -84,7 +103,7 @@ func (g *Gateway) start(ctx context.Context, r *run) (*activeTurn, *attemptFailu
 			return nil, &attemptFailure{err: limitErr}
 		}
 		if ctx.Err() != nil {
-			return nil, cancelledFailure()
+			return nil, g.cancelledOn(snap.Account, snap.SessionID)
 		}
 		return nil, g.warmFailure(snap, err)
 	}
@@ -120,16 +139,15 @@ func (g *Gateway) warmFailure(snap snapshot, err error) *attemptFailure {
 	if !errors.As(err, &accountErr) {
 		accountErr = newAccountError("could not resume the conversation's session", false, err)
 	}
-	return g.accountFailure(snap.Account, accountErr)
+	failure := g.accountFailure(snap.Account, accountErr)
+	failure.sessionID = snap.SessionID
+	return failure
 }
 
 // accountFailure is a failure of the account to serve the conversation.
 func (g *Gateway) accountFailure(id string, err *accountError) *attemptFailure {
-	name := id
-	if account := g.pool.Account(id); account != nil {
-		name = account.Name()
-	}
-	g.log.Warn("account could not serve the conversation", "account", name, "definite", err.definite, "wait", err.wait, "err", err)
+	name := g.accountDisplayName(id)
+	g.log.Warn("account could not serve the conversation", "account", cmp.Or(name, id), "definite", err.definite, "wait", err.wait, "err", err)
 	if err.wait > 0 {
 		secs := int(math.Ceil(err.wait.Seconds()))
 		return &attemptFailure{
@@ -516,7 +534,7 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 			}
 			if ctx.Err() != nil {
 				g.releaseClaim(at)
-				return nil, cancelledFailure()
+				return nil, g.cancelledOn(account.ID(), at.sess.id)
 			}
 			g.launch(at, account, r, slug, tier, freshPrompt(r.t), 0)
 			return at, nil
@@ -527,7 +545,7 @@ func (g *Gateway) startFresh(ctx context.Context, r *run, reason ReplayReason) (
 			return nil, &attemptFailure{err: limitErr}
 		}
 		if ctx.Err() != nil {
-			return nil, cancelledFailure()
+			return nil, g.cancelledOn(account.ID(), "")
 		}
 		authFailed := g.handleAuthError(account, err)
 		return nil, g.accountFailure(account.ID(), newAccountError("could not start a session on the account", authFailed, err))

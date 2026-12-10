@@ -3,6 +3,7 @@ package admin
 import (
 	"cmp"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -236,6 +237,9 @@ func (h *Handler) listKeys(w http.ResponseWriter, r *http.Request) {
 	for _, a := range h.pool.Accounts() {
 		accounts = append(accounts, keyAccountView{ID: a.ID(), Name: a.Name(), Dedicated: a.Dedicated()})
 	}
+	slices.SortFunc(accounts, func(a, b keyAccountView) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+	})
 	out := keysView{Keys: []keyView{}, Groups: usage.Groups, Accounts: accounts}
 	for _, k := range keys {
 		out.Keys = append(out.Keys, h.buildKeyView(k, spends[k.Hash], byHash[k.Hash], quotaByHash[k.Hash]))

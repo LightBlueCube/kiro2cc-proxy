@@ -2011,7 +2011,7 @@ func TestModelsRouteToAccountsOfferingThem(t *testing.T) {
 		t.Fatalf("switch = %+v", r.err)
 	}
 	records := h.records.all(t, 5)
-	want := []struct{ account, slug string }{{"acct1", "claude-opus-5-5-high"}, {"acct0", "gemini-3.8-flash-low"}, {"acct1", "gemini-3.8-flash-medium"}, {"", ""}, {"acct1", "claude-opus-5-5-high"}}
+	want := []struct{ account, slug string }{{"acct1", "claude-opus-5-5-high"}, {"acct0", "gemini-3.8-flash-low"}, {"acct1", "gemini-3.8-flash-medium"}, {"acct0", ""}, {"acct1", "claude-opus-5-5-high"}}
 	for i, w := range want {
 		if records[i].Account != w.account || records[i].Slug != w.slug {
 			t.Errorf("record %d = %s %s, want %s %s", i, records[i].Account, records[i].Slug, w.account, w.slug)
@@ -4859,6 +4859,131 @@ func TestDedicatedAccountRouting(t *testing.T) {
 		recs := h.records.all(t, 2)
 		if recs[1].Account != "acct1" || recs[1].Mode != ModeReplay {
 			t.Fatalf("turn2 record = %s %s, want acct1 replay", recs[1].Account, recs[1].Mode)
+		}
+	})
+}
+
+func TestStartFailuresRecordAccountAndSession(t *testing.T) {
+	ctx := context.Background()
+	const model = "gemini-3.8-flash"
+
+	t.Run("reopen_failure_records_account_and_session", func(t *testing.T) {
+		h := newHarness(t, 2, nil)
+		acct0, acct1 := h.p.Account("acct0"), h.p.Account("acct1")
+		acct0.SetRouting(10, false, nil)
+		acct1.SetRouting(0, false, nil)
+
+		first := h.complete(ctx, "alice", conv.Request{Model: model, Messages: []conv.Message{user("hello")}})
+		if first.err != nil {
+			t.Fatalf("first = %+v", first.err)
+		}
+		firstRec := h.records.all(t, 1)[0]
+		if firstRec.Account != "acct0" || firstRec.SessionID == "" {
+			t.Fatalf("first rec = %+v, want acct0 with session", firstRec)
+		}
+
+		// Close the idle session so the follow-up must reopen it, then replace
+		// its store file with a directory so os.Stat passes while agy fails to
+		// read it (triggers "could not reopen the conversation's session").
+		if err := h.gw.CloseSession(ctx, "acct0", firstRec.SessionID); err != nil {
+			t.Fatalf("CloseSession: %v", err)
+		}
+		storePath := acct0.ConversationStore(firstRec.SessionID)
+		if err := os.Remove(storePath); err != nil {
+			t.Fatalf("remove store: %v", err)
+		}
+		if err := os.Mkdir(storePath, 0o700); err != nil {
+			t.Fatalf("mkdir store: %v", err)
+		}
+
+		followUp := conv.Request{
+			Model: model,
+			Messages: []conv.Message{
+				user("hello"),
+				{Role: conv.RoleAssistant, Text: first.text, Anchors: []string{first.anchor}},
+				user("follow-up"),
+			},
+		}
+		for attempt := 1; attempt <= 2; attempt++ {
+			res := h.complete(ctx, "alice", followUp)
+			wantLeft := fmt.Sprintf("(%d of %d). Retries left before switching accounts: %d.", attempt, failuresBeforeSwitch, failuresBeforeSwitch-attempt)
+			if res.err == nil || !strings.Contains(res.err.Message, "could not reopen the conversation's session") || !strings.Contains(res.err.Message, wantLeft) {
+				t.Fatalf("attempt %d err = %+v, want reopen failure with %q", attempt, res.err, wantLeft)
+			}
+		}
+
+		recs := h.records.all(t, 3)
+		for i, rec := range recs[1:] {
+			if rec.Account != "acct0" || rec.AccountName != acct0.Name() || rec.SessionID != firstRec.SessionID {
+				t.Fatalf("reopen failure %d record = account:%q name:%q session:%q, want acct0 / %q / %q",
+					i+1, rec.Account, rec.AccountName, rec.SessionID, acct0.Name(), firstRec.SessionID)
+			}
+		}
+	})
+
+	t.Run("check_account_and_open_session_failures_record_account", func(t *testing.T) {
+		h := newHarness(t, 2, nil)
+		acct0, acct1 := h.p.Account("acct0"), h.p.Account("acct1")
+		acct0.SetRouting(10, false, nil)
+		acct1.SetRouting(0, false, nil)
+
+		first := h.complete(ctx, "alice", conv.Request{Model: model, Messages: []conv.Message{user("hi")}})
+		if first.err != nil {
+			t.Fatalf("first = %+v", first.err)
+		}
+		sessID := h.records.all(t, 1)[0].SessionID
+
+		followUp := conv.Request{
+			Model: model,
+			Messages: []conv.Message{
+				user("hi"),
+				{Role: conv.RoleAssistant, Text: first.text, Anchors: []string{first.anchor}},
+				user("next"),
+			},
+		}
+
+		// Paused bound account fails in checkAccount and records account + session.
+		acct0.SetPaused(true)
+		paused := h.complete(ctx, "alice", followUp)
+		if paused.err == nil || !strings.Contains(paused.err.Message, "account holding this conversation is unavailable") {
+			t.Fatalf("paused = %+v", paused.err)
+		}
+		pausedRec := h.records.all(t, 2)[1]
+		if pausedRec.Account != "acct0" || pausedRec.AccountName != acct0.Name() || pausedRec.SessionID != sessID {
+			t.Fatalf("paused record = account:%q name:%q session:%q, want acct0 / %q / %q",
+				pausedRec.Account, pausedRec.AccountName, pausedRec.SessionID, acct0.Name(), sessID)
+		}
+
+		// Removed bound account records account ID + session with empty AccountName
+		// so historical MAX(account_name) is not overwritten with raw IDs.
+		if err := h.p.Remove("acct0"); err != nil {
+			t.Fatalf("remove acct0: %v", err)
+		}
+		removed := h.complete(ctx, "bob", followUp)
+		if removed.err == nil || !strings.Contains(removed.err.Message, "was removed") {
+			t.Fatalf("removed = %+v", removed.err)
+		}
+		removedRec := h.records.all(t, 3)[2]
+		if removedRec.Account != "acct0" || removedRec.AccountName != "" || removedRec.SessionID != sessID {
+			t.Fatalf("removed record = account:%q name:%q session:%q, want acct0 / \"\" / %q",
+				removedRec.Account, removedRec.AccountName, removedRec.SessionID, sessID)
+		}
+	})
+
+	t.Run("open_session_failure_records_account", func(t *testing.T) {
+		h := newHarness(t, 2, map[int][]string{0: {"FAKE_AGY_AUTH_MODE=invalid_grant"}})
+		acct0, acct1 := h.p.Account("acct0"), h.p.Account("acct1")
+		acct0.SetRouting(10, false, nil)
+		acct1.SetRouting(0, false, nil)
+
+		res := h.complete(ctx, "alice", conv.Request{Model: model, Messages: []conv.Message{user("hi")}})
+		if res.err == nil || !strings.Contains(res.err.Message, "could not start a session on the account") {
+			t.Fatalf("open session err = %+v", res.err)
+		}
+		rec := h.records.all(t, 1)[0]
+		if rec.Account != "acct0" || rec.AccountName != acct0.Name() || rec.SessionID != "" {
+			t.Fatalf("open session failure record = account:%q name:%q session:%q, want acct0 / %q / \"\"",
+				rec.Account, rec.AccountName, rec.SessionID, acct0.Name())
 		}
 	})
 }

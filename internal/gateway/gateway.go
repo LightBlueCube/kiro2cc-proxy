@@ -492,6 +492,12 @@ func (g *Gateway) serve(ctx context.Context, caller conv.Caller, req conv.Reques
 		failure = g.consume(ctx, at, r, w)
 	}
 	if failure != nil {
+		if rec.Account == "" && failure.account != "" {
+			rec.Account, rec.AccountName = failure.account, failure.accountName
+		}
+		if rec.SessionID == "" && failure.sessionID != "" {
+			rec.SessionID = failure.sessionID
+		}
 		if failure.retry {
 			g.log.Warn("request failed on its account", "account", cmp.Or(failure.accountName, failure.account), "definite", failure.definite, "err", failure.err.Message)
 		}
@@ -654,6 +660,7 @@ type attemptFailure struct {
 	err         *conv.Error
 	account     string
 	accountName string
+	sessionID   string
 	retry       bool
 	definite    bool
 	quotaWait   time.Duration

@@ -2051,3 +2051,57 @@ func TestKeyAllowedAccountsAdminAndUserAPI(t *testing.T) {
 		t.Fatalf("after clear accounts = %v, want empty", caller.Accounts)
 	}
 }
+
+func TestKeysAccountsOrderMatchesAccountsPage(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if err := SetPassword(ctx, e.st, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	c := e.client("203.0.113.1")
+	c.login(testPassword)
+
+	add := func(name string) string {
+		r := c.do("POST", "/admin/api/accounts", map[string]any{"name": name, "env": []string{agytest.EnvRun + "=1"}}, nil)
+		if r.status != http.StatusOK {
+			t.Fatalf("add %s = %d %s", name, r.status, r.raw)
+		}
+		return r.body["id"].(string)
+	}
+	assertSameOrder := func(wantNames []string) {
+		t.Helper()
+		ar := c.do("GET", "/admin/api/accounts", nil, nil)
+		var acctViews []accountView
+		if ar.status != http.StatusOK || json.Unmarshal([]byte(ar.raw), &acctViews) != nil {
+			t.Fatalf("GET accounts = %d %s", ar.status, ar.raw)
+		}
+		kr := c.do("GET", "/admin/api/keys", nil, nil)
+		var kv keysView
+		if kr.status != http.StatusOK || json.Unmarshal([]byte(kr.raw), &kv) != nil {
+			t.Fatalf("GET keys = %d %s", kr.status, kr.raw)
+		}
+		var acctIDs, keyAcctIDs, keyAcctNames []string
+		for _, a := range acctViews {
+			acctIDs = append(acctIDs, a.ID)
+		}
+		for _, a := range kv.Accounts {
+			keyAcctIDs = append(keyAcctIDs, a.ID)
+			keyAcctNames = append(keyAcctNames, a.Name)
+		}
+		if !slices.Equal(keyAcctIDs, acctIDs) || !slices.Equal(keyAcctNames, wantNames) {
+			t.Fatalf("keys accounts = %v (%v), accounts page = %v, want names %v", keyAcctNames, keyAcctIDs, acctIDs, wantNames)
+		}
+	}
+
+	// Add accounts out of alphabetical order.
+	add("zeta")
+	alphaID := add("alpha")
+	add("middle")
+	assertSameOrder([]string{"alpha", "middle", "zeta"})
+
+	// Renaming an account updates order in both endpoints identically.
+	if r := c.do("PUT", "/admin/api/accounts/"+alphaID+"/name", map[string]any{"name": "omega"}, nil); r.status != http.StatusOK {
+		t.Fatalf("rename = %d %s", r.status, r.raw)
+	}
+	assertSameOrder([]string{"middle", "omega", "zeta"})
+}
