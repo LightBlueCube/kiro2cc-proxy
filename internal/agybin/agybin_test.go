@@ -168,6 +168,113 @@ func TestMatchGateKindsAroundConcat(t *testing.T) {
 	}
 }
 
+func TestEncodeCallRel32(t *testing.T) {
+	dst := make([]byte, 5)
+	if err := encodeCallRel32(dst, -0x26d21d9); err != nil {
+		t.Fatalf("encodeCallRel32: %v", err)
+	}
+	if dst[0] != opCallRel32 {
+		t.Fatalf("opcode = %#x, want %#x", dst[0], opCallRel32)
+	}
+	if got := int32(binary.LittleEndian.Uint32(dst[1:])); got != -0x26d21d9 {
+		t.Fatalf("rel = %#x, want %#x", got, -0x26d21d9)
+	}
+	if err := encodeCallRel32(dst, 1<<32); err == nil {
+		t.Fatal("want error for out-of-range rel32 displacement")
+	}
+}
+
+func TestMatchesMorestackSpill(t *testing.T) {
+	// Prologue + morestack stub matching authstore.writeFileAtomic:
+	//   lea r12, [rsp-0x20]; cmp r12, [r14+0x10]; jbe +0x04; nop*4;
+	//   mov [rsp+8],rax; mov [rsp+16],rbx; mov [rsp+24],rcx; mov [rsp+32],rdi; mov [rsp+40],rsi;
+	//   call runtime.morestack_noctxt
+	basePrefix := "4c 8d 64 24 e0 4d 3b 66 10 0f 86 04 00 00 00 90 90 90 90 "
+	fiveArgs := "48 89 44 24 08 48 89 5c 24 10 48 89 4c 24 18 48 89 7c 24 20 48 89 74 24 28 "
+	callStub := "e8 00 00 00 00"
+
+	cases := []struct {
+		name   string
+		spills string
+		want   bool
+	}{
+		{
+			name:   "exact_five_arg_regs",
+			spills: fiveArgs,
+			want:   true,
+		},
+		{
+			name:   "with_align_nop_and_disp0_disp32",
+			spills: "48 89 04 24 48 89 5c 24 10 48 89 4c 24 18 48 89 bc 24 20 00 00 00 48 89 74 24 28 66 90 ",
+			want:   true,
+		},
+		{
+			name:   "extra_64bit_r8_arg_rejected",
+			spills: fiveArgs + "4c 89 44 24 30 ",
+			want:   false,
+		},
+		{
+			name:   "extra_32bit_r8d_perm_arg_rejected",
+			spills: fiveArgs + "44 89 44 24 30 ",
+			want:   false,
+		},
+		{
+			name:   "missing_fifth_arg_rejected",
+			spills: "48 89 44 24 08 48 89 5c 24 10 48 89 4c 24 18 48 89 7c 24 20 ",
+			want:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := hexBytes(t, basePrefix+tc.spills+callStub)
+			callAt := len(body) - 5
+			if got := matchesMorestackSpill(body, callAt, atomicWriteArgRegMask); got != tc.want {
+				t.Fatalf("matchesMorestackSpill = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHasPrivateFileModeSetup(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{
+			// Exact snippet from cliFileTokenStorage.updateStoredToken.
+			name: "token_storage_0600",
+			body: "41 b8 80 01 00 00 e8 00 00 00 00",
+			want: true,
+		},
+		{
+			// Exact snippet from acpauth.RememberMethod (r8d loaded 19 bytes before call).
+			name: "acpauth_remember_method_0600",
+			body: "41 b8 80 01 00 00 48 8b 5c 24 30 48 89 c1 48 8b 44 24 38 e8 00 00 00 00",
+			want: true,
+		},
+		{
+			name: "world_readable_0644_rejected",
+			body: "41 b8 a4 01 00 00 e8 00 00 00 00",
+			want: false,
+		},
+		{
+			name: "wrong_register_eax_rejected",
+			body: "b8 80 01 00 00 e8 00 00 00 00",
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := hexBytes(t, tc.body)
+			callAt := len(body) - 5
+			if got := hasPrivateFileModeSetup(body, callAt); got != tc.want {
+				t.Fatalf("hasPrivateFileModeSetup = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestPinnedBuild runs against a real agy: AGYBIN_TEST_BIN=/path/antigravity.
 func TestPinnedBuild(t *testing.T) {
 	src := os.Getenv("AGYBIN_TEST_BIN")

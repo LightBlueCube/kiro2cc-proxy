@@ -3,6 +3,7 @@ package agybin
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -16,19 +17,25 @@ const (
 	// 256K token clamp in utils.GetCheckpointConfig.
 	checkpointClampLimit uint32 = 256_000
 
+	// Owner-only mode (0600) passed to os.WriteFile at auth/token file writers,
+	// matching the 0600 mode os.CreateTemp enforces inside authstore.writeFileAtomic.
+	privateFileMode uint32 = 0o600
+
 	// Protobuf step-type enum values for USER_INPUT / CHECKPOINT.
 	cortexStepUserInput      int8 = 0x08
 	cortexStepUserInputAlt   int8 = 0x13
 	oneHarnessStepUserInput  int8 = 0x0e
 	oneHarnessStepCheckpoint int8 = 0x17
 
-	overrideScanWindow     = 96
-	epilogueScanWindow     = 64
-	truncRetScanWindow     = 32
-	selectPreScanWindow    = 32
-	gateKindsPreScanWindow = 48
-	maxStepLoadSlotBytes   = 32
-	zeroReturnPatchSize    = 7 // xor eax, eax (2) + jmp rel32 (5)
+	overrideScanWindow          = 96
+	epilogueScanWindow          = 64
+	truncRetScanWindow          = 32
+	selectPreScanWindow         = 32
+	gateKindsPreScanWindow      = 48
+	writeFilePermPreScanWindow  = 32
+	morestackPrologueScanWindow = 24
+	maxStepLoadSlotBytes        = 32
+	zeroReturnPatchSize         = 7 // xor eax, eax (2) + jmp rel32 (5)
 )
 
 // Trailing package-qualified Go symbol names resolved uniquely via pclntab.
@@ -47,22 +54,46 @@ const (
 	fnFileWatcherListen               = "file_watcher.(*FileWatcherDefault).listenAndForwardEvents"
 	fnRuntimeSelectgo                 = "runtime.selectgo"
 	fnRuntimeConcatstring2            = "runtime.concatstring2"
+	fnRuntimeMorestackNoCtxt          = "runtime.morestack_noctxt"
 	fnACPImageMimeType                = "acp.isImageMimeType"
 	fnACPServerImageMimeType          = "server.isImageMimeType"
 	fnGateKinds                       = "customizations.gateKinds"
 	fnCustomizationDiscoveryOverrides = "config.applyCustomizationDiscoveryOverrides"
+	fnOSWriteFile                     = "os.WriteFile"
+	fnOSCreateTemp                    = "os.CreateTemp"
+	fnOSFileWrite                     = "os.(*File).Write"
+	fnOSRename                        = "os.rename"
+	fnOSRenameExported                = "os.Rename"
+	fnAuthstoreWriteFileAtomic        = "authstore.writeFileAtomic"
+	fnCLIFileTokenUpdate              = "auth.(*cliFileTokenStorage).updateStoredToken"
+	fnCLIFileTokenSaveUserTier        = "auth.(*cliFileTokenStorage).SaveUserTier"
+	fnFileTokenUpdate                 = "codeassistclient.(*fileTokenStorage).UpdateStoredToken"
+	fnACPRememberMethod               = "acpauth.RememberMethod"
+)
+
+// x86-64 integer register numbers used by structural matchers and ABI checks.
+const (
+	regRAX uint8 = 0
+	regRCX uint8 = 1
+	regRBX uint8 = 3
+	regRSI uint8 = 6
+	regRDI uint8 = 7
+	regR8  uint8 = 8
+
+	// Go amd64 ABIInternal argument register set for func(path string, data []byte) error:
+	// path in (rax, rbx), data in (rcx, rdi, rsi).
+	atomicWriteArgRegMask uint16 = 1<<regRAX | 1<<regRBX | 1<<regRCX | 1<<regRDI | 1<<regRSI
 )
 
 var (
-	retTrueX64        = []byte{0xb8, 0x01, 0x00, 0x00, 0x00, opRet} // mov eax, 1; ret
-	testBLBLNop       = []byte{0x84, 0xdb, opNOP}                   // test bl, bl; nop
-	testALAL          = []byte{0x84, 0xc0}                          // test al, al
-	xorEDIEDI         = []byte{0x31, 0xff}                          // xor edi, edi
-	movEDI0           = []byte{0xbf, 0x00, 0x00, 0x00, 0x00}        // mov edi, 0
-	movESI2           = []byte{0xbe, 0x02, 0x00, 0x00, 0x00}        // mov esi, 2
-	movR8D1           = []byte{0x41, 0xb8, 0x01, 0x00, 0x00, 0x00}  // mov r8d, 1
-	xorEAXEAX         = []byte{0x31, 0xc0}                          // xor eax, eax
-	regRAX      uint8 = 0
+	retTrueX64  = []byte{0xb8, 0x01, 0x00, 0x00, 0x00, opRet} // mov eax, 1; ret
+	testBLBLNop = []byte{0x84, 0xdb, opNOP}                   // test bl, bl; nop
+	testALAL    = []byte{0x84, 0xc0}                          // test al, al
+	xorEDIEDI   = []byte{0x31, 0xff}                          // xor edi, edi
+	movEDI0     = []byte{0xbf, 0x00, 0x00, 0x00, 0x00}        // mov edi, 0
+	movESI2     = []byte{0xbe, 0x02, 0x00, 0x00, 0x00}        // mov esi, 2
+	movR8D1     = []byte{0x41, 0xb8, 0x01, 0x00, 0x00, 0x00}  // mov r8d, 1
+	xorEAXEAX   = []byte{0x31, 0xc0}                          // xor eax, eax
 )
 
 // patch is one behaviour change, made at one or more sites.
@@ -190,6 +221,47 @@ var patches = []patch{
 		sites: []site{
 			{function: fnGateKinds, locate: locateCustomizationGateKinds},
 			{function: fnCustomizationDiscoveryOverrides, locate: locateCustomizationDiscoveryOverrides},
+		},
+	},
+	{
+		// Make auth/token file writes atomic across concurrent --process-per-session
+		// workers. agy writes antigravity-oauth-token and cache/acp-auth-state.json
+		// directly via os.WriteFile(path, data, 0o600) (O_WRONLY|O_CREATE|O_TRUNC).
+		// When two workers refresh an expired OAuth token concurrently and produce
+		// different JSON lengths (e.g. RFC3339Nano trimming trailing fractional
+		// zeros), interleaved O_TRUNC/write leaves trailing garbage like `}}` and
+		// permanently corrupts the token file; concurrent readers or SIGKILL can
+		// also observe an empty/truncated file.
+		//
+		// Fix: redirect the single `call os.WriteFile` in each of the 4 writers to
+		// agy's own standalone helper authstore.writeFileAtomic(path, data) error,
+		// which creates an exclusive 0600 temp file (".<base>-*") in the same
+		// directory, writes, closes, atomically renames over path, and defers
+		// os.Remove(tmp).
+		//
+		// Go amd64 ABIInternal bridge contract (verified in locateAtomicAuthWrite):
+		//   os.WriteFile(name string, data []byte, perm FileMode) error
+		//     in:  rax=name.ptr, rbx=name.len, rcx=data.ptr, rdi=data.len, rsi=data.cap, r8d=0o600
+		//     out: rax=err.tab, rbx=err.data
+		//   authstore.writeFileAtomic(path string, data []byte) error
+		//     in:  rax=path.ptr, rbx=path.len, rcx=data.ptr, rdi=data.len, rsi=data.cap
+		//     out: rax=err.tab, rbx=err.data
+		// Both take register-only arguments (no stack args); r8d is caller-saved and
+		// ignored by writeFileAtomic, while os.CreateTemp still enforces mode 0600.
+		//
+		// Future agy migration notes:
+		//   - If a site reports 0 matches, check whether upstream already switched
+		//     that writer to atomic temp+rename (then drop that site) or inlined /
+		//     moved the helper (add alias or update fn*).
+		//   - If authstore.writeFileAtomic fails ABI verification or disappears,
+		//     re-audit its signature/spills in disassembly before updating, or
+		//     locate another standalone atomic-write helper with matching ABI.
+		name: "atomic-auth-write",
+		sites: []site{
+			{function: fnCLIFileTokenUpdate, locate: locateAtomicAuthWrite},
+			{function: fnCLIFileTokenSaveUserTier, locate: locateAtomicAuthWrite},
+			{function: fnFileTokenUpdate, locate: locateAtomicAuthWrite},
+			{function: fnACPRememberMethod, locate: locateAtomicAuthWrite},
 		},
 	},
 }
@@ -674,4 +746,141 @@ func locateCustomizationDiscoveryOverrides(im *image, fn function) ([]func() err
 		fn.body[0] = opRet
 		return nil
 	}}, nil
+}
+
+// locateAtomicAuthWrite redirects a direct `call os.WriteFile(..., 0o600)` to
+// authstore.writeFileAtomic after verifying the helper's ABI and implementation.
+func locateAtomicAuthWrite(im *image, fn function) ([]func() error, error) {
+	target, err := im.function(fnAuthstoreWriteFileAtomic)
+	if err != nil {
+		return nil, fmt.Errorf("atomic write target %s: %w", fnAuthstoreWriteFileAtomic, err)
+	}
+	if err := verifyAtomicWriteHelper(im, target); err != nil {
+		return nil, fmt.Errorf("verify %s: %w", target.name, err)
+	}
+
+	writeCalls, err := im.callsTo(fn, fnOSWriteFile)
+	if err != nil {
+		return nil, err
+	}
+
+	var hits []func() error
+	for _, callAt := range writeCalls {
+		if !hasPrivateFileModeSetup(fn.body, callAt) {
+			continue
+		}
+		off := callAt
+		rel := int64(target.addr) - int64(fn.addr+uint64(off)+5)
+		hits = append(hits, func() error {
+			return encodeCallRel32(fn.body[off:off+5], rel)
+		})
+	}
+	return hits, nil
+}
+
+// verifyAtomicWriteHelper guards the cross-function call redirect against
+// silent ABI or semantic drift when migrating to a newer agy build:
+//  1. target's morestack prologue spills exactly {rax, rbx, rcx, rdi, rsi}
+//     (confirming the 5-register `(path string, data []byte)` entry ABI).
+//  2. target calls os.CreateTemp, os.(*File).Write, and os.rename/os.Rename
+//     (confirming temp-file + atomic rename semantics).
+func verifyAtomicWriteHelper(im *image, target function) error {
+	morestackCalls, err := im.callsTo(target, fnRuntimeMorestackNoCtxt)
+	if err != nil {
+		return err
+	}
+	if len(morestackCalls) != 1 || !matchesMorestackSpill(target.body, morestackCalls[0], atomicWriteArgRegMask) {
+		return fmt.Errorf("unexpected morestack argument spill set (expected rax,rbx,rcx,rdi,rsi for (string, []byte))")
+	}
+
+	checks := []struct {
+		label string
+		names []string
+	}{
+		{"os.CreateTemp", []string{fnOSCreateTemp}},
+		{"os.(*File).Write", []string{fnOSFileWrite}},
+		{"os.rename/Rename", []string{fnOSRename, fnOSRenameExported}},
+	}
+	for _, c := range checks {
+		ok, err := hasCallToAny(im, target, c.names...)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("missing expected call to %s", c.label)
+		}
+	}
+	return nil
+}
+
+// matchesMorestackSpill locates the entry stack-check `jbe` jump to the
+// runtime.morestack_noctxt stub and verifies that every instruction between
+// the stub entry and the morestack call is a 64-bit register spill (or NOP),
+// covering exactly wantMask.
+func matchesMorestackSpill(body []byte, morestackCallAt int, wantMask uint16) bool {
+	scanEnd := min(len(body), morestackPrologueScanWindow)
+	for at := 0; at < scanEnd; at++ {
+		jbe, ok := decodeJcc(body, at, ccBE)
+		if !ok || jbe.target <= at || jbe.target >= morestackCallAt {
+			continue
+		}
+		if spillMaskAt(body, jbe.target, morestackCallAt) == wantMask {
+			return true
+		}
+	}
+	return false
+}
+
+// spillMaskAt walks [start, end) expecting only 64-bit stack spills and
+// alignment NOPs. Returns 0 if any other instruction is encountered or if the
+// walk does not land exactly on end.
+func spillMaskAt(body []byte, start, end int) uint16 {
+	var mask uint16
+	pos := start
+	for pos < end {
+		pos = skipAlignNOPs(body, pos)
+		if pos >= end {
+			break
+		}
+		reg, size, ok := decodeStackSpill64(body, pos)
+		if !ok {
+			return 0
+		}
+		mask |= 1 << reg
+		pos += size
+	}
+	if pos != end {
+		return 0
+	}
+	return mask
+}
+
+// hasPrivateFileModeSetup checks that the call site loads perm = 0o600 into
+// r8d immediately before `call os.WriteFile`, matching the 0600 mode created by
+// authstore.writeFileAtomic's os.CreateTemp.
+func hasPrivateFileModeSetup(body []byte, callAt int) bool {
+	lo := max(0, callAt-writeFilePermPreScanWindow)
+	for at := lo; at < callAt; at++ {
+		reg, imm, size, ok := decodeMovR32Imm32(body, at)
+		if ok && reg == regR8 && imm == privateFileMode && at+size <= callAt {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCallToAny(im *image, fn function, names ...string) (bool, error) {
+	for _, name := range names {
+		calls, err := im.callsTo(fn, name)
+		if errors.Is(err, errNoFunction) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if len(calls) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }

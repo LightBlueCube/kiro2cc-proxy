@@ -35,12 +35,17 @@ const (
 	rexRB   = 0x45
 	rexW    = 0x48
 	rexWB   = 0x49
+	rexWR   = 0x4c
 	rexWRB  = 0x4d
 
-	modrmRegMask = 0xc0
-	modrmCmpBase = 0xf8 // mod=3, reg=/7 (CMP)
-	modrmCallMin = 0xd0 // mod=3, reg=/2 (CALL r64)
-	modrmCallMax = 0xd7
+	modrmRegMask   = 0xc0
+	modrmDisp8Mask = 0x40
+	modrmDisp32    = 0x80
+	modrmSIB       = 0x04
+	sibRSP         = 0x24
+	modrmCmpBase   = 0xf8 // mod=3, reg=/7 (CMP)
+	modrmCallMin   = 0xd0 // mod=3, reg=/2 (CALL r64)
+	modrmCallMax   = 0xd7
 )
 
 // x86-64 condition codes (low nibble of Jcc / CMOVcc).
@@ -48,6 +53,7 @@ const (
 	ccB  uint8 = 0x2 // below (unsigned <)
 	ccE  uint8 = 0x4 // equal / zero
 	ccNE uint8 = 0x5 // not equal / not zero
+	ccBE uint8 = 0x6 // below or equal (unsigned <=)
 	ccL  uint8 = 0xc // less (signed <)
 	ccLE uint8 = 0xe // less or equal (signed <=)
 	ccG  uint8 = 0xf // greater (signed >)
@@ -119,6 +125,16 @@ func encodeJmpRel32(dst []byte, rel int64) error {
 		return fmt.Errorf("jump displacement %d is out of rel32 range", rel)
 	}
 	dst[0] = opJmpRel32
+	binary.LittleEndian.PutUint32(dst[1:], uint32(int32(rel)))
+	return nil
+}
+
+// encodeCallRel32 writes a 5-byte CALL rel32 at dst for relative displacement rel.
+func encodeCallRel32(dst []byte, rel int64) error {
+	if rel != int64(int32(rel)) {
+		return fmt.Errorf("call displacement %d is out of rel32 range", rel)
+	}
+	dst[0] = opCallRel32
 	binary.LittleEndian.PutUint32(dst[1:], uint32(int32(rel)))
 	return nil
 }
@@ -262,6 +278,43 @@ func decodeIndirectCall(body []byte, at int) (size int, ok bool) {
 		return 3, true
 	}
 	return 0, false
+}
+
+// decodeStackSpill64 matches MOV [rsp+disp], r64 (48/4c 89 ModRM 24 [disp]),
+// emitted by Go's runtime.morestack prologue stub to save incoming register
+// arguments on the stack.
+func decodeStackSpill64(body []byte, at int) (reg uint8, size int, ok bool) {
+	if at+4 > len(body) || body[at+1] != opMovRMR32 || body[at+3] != sibRSP {
+		return 0, 0, false
+	}
+	rex := body[at]
+	if rex != rexW && rex != rexWR {
+		return 0, 0, false
+	}
+	modrm := body[at+2]
+	if modrm&7 != modrmSIB {
+		return 0, 0, false
+	}
+	var dispSize int
+	switch modrm & modrmRegMask {
+	case 0:
+		dispSize = 0
+	case modrmDisp8Mask:
+		dispSize = 1
+	case modrmDisp32:
+		dispSize = 4
+	default:
+		return 0, 0, false
+	}
+	size = 4 + dispSize
+	if at+size > len(body) {
+		return 0, 0, false
+	}
+	reg = (modrm >> 3) & 7
+	if rex == rexWR {
+		reg += 8
+	}
+	return reg, size, true
 }
 
 // skipAlignNOPs advances past 1-to-9-byte x86-64 alignment NOP padding.
