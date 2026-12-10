@@ -2,6 +2,7 @@ package egress
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -286,9 +287,10 @@ func TestParseAndMatchRules(t *testing.T) {
 		{target: "other.example.com:8080", route: Route{Direct: true}},
 		{target: "other.example.com:443", route: Route{Proxy: "http://127.0.0.1:7890"}},
 	}
+	compiledAcct := compileRoute(acctRoute)
 	for _, tc := range cases {
-		got := resolve(rules, acctRoute, tc.target)
-		if got.reject != tc.reject || got.drop != tc.drop || got.route != tc.route {
+		got := resolve(rules, compiledAcct, tc.target)
+		if got.reject != tc.reject || got.drop != tc.drop || got.route.Route != tc.route {
 			t.Errorf("resolve(%q) = %+v, want reject=%v drop=%v route=%+v", tc.target, got, tc.reject, tc.drop, tc.route)
 		}
 	}
@@ -298,7 +300,7 @@ func TestParseAndMatchRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := resolve(domWildcard, acctRoute, "127.0.0.1:443"); got.reject {
+	if got := resolve(domWildcard, compiledAcct, "127.0.0.1:443"); got.reject {
 		t.Fatalf("DOMAIN-WILDCARD matched IP literal: %+v", got)
 	}
 
@@ -419,5 +421,222 @@ func TestEgressRulesLiveAndTunnelReeval(t *testing.T) {
 	via2Conn.Close()
 	if got := upstream2.targets(); len(got) != 1 || got[0] != echoKeep {
 		t.Fatalf("upstream2 saw %v", got)
+	}
+}
+
+func TestDialContext(t *testing.T) {
+	s := newServer(t)
+	target := echoServer(t)
+	upstream := startUpstream(t)
+
+	// Unknown account is refused fail-closed.
+	if _, err := s.DialContext(context.Background(), "missing", target); err == nil {
+		t.Fatal("unknown account succeeded")
+	}
+
+	s.Register("main")
+	// Zero route is refused and records Refused + LastError.
+	if _, err := s.DialContext(context.Background(), "main", target); err == nil {
+		t.Fatal("zero route succeeded")
+	}
+	if st, _ := s.Stats("main"); st.Refused != 1 || !strings.Contains(st.LastError, "direct connections are not allowed") {
+		t.Fatalf("stats after zero route = %+v", st)
+	}
+
+	// Rule REJECT blocks without polluting Refused.
+	defaults, err := ParseRules(DefaultRules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetRules(defaults)
+	if _, err := s.DialContext(context.Background(), "main", "play.googleapis.com:443"); err == nil {
+		t.Fatal("rejected host succeeded")
+	}
+	if st, _ := s.Stats("main"); st.Rejected != 1 || st.Refused != 1 {
+		t.Fatalf("stats after reject = %+v", st)
+	}
+
+	// Direct route updates BytesOut and BytesIn live while the connection stays open.
+	s.SetRoute("main", Route{Direct: true})
+	conn, err := s.DialContext(context.Background(), "main", target)
+	if err != nil {
+		t.Fatalf("direct DialContext: %v", err)
+	}
+	if got := roundTrip(t, conn, bufio.NewReader(conn), "live-bytes"); got != "echo: live-bytes" {
+		t.Fatalf("direct roundTrip = %q", got)
+	}
+	st, _ := s.Stats("main")
+	if st.Open != 1 || st.Connections != 1 || st.BytesOut == 0 || st.BytesIn == 0 {
+		t.Fatalf("live stats while open = %+v, want Open=1 Connections=1 BytesOut>0 BytesIn>0", st)
+	}
+
+	// Changing route immediately closes the open DialContext connection.
+	s.SetRoute("main", Route{Proxy: "http://user:pass@" + upstream.addr})
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 16)
+	if _, err := conn.Read(buf); err == nil {
+		t.Fatal("DialContext conn survived SetRoute")
+	}
+	conn.Close()
+
+	// Dialing through upstream proxy forwards credentials and tracks stats.
+	viaUp, err := s.DialContext(context.Background(), "main", target)
+	if err != nil {
+		t.Fatalf("upstream DialContext: %v", err)
+	}
+	if got := roundTrip(t, viaUp, bufio.NewReader(viaUp), "via-up"); got != "echo: via-up" {
+		t.Fatalf("upstream roundTrip = %q", got)
+	}
+	if got := upstream.targets(); len(got) != 1 || got[0] != target {
+		t.Fatalf("upstream targets = %v, want [%s]", got, target)
+	}
+
+	// Rule change rejecting the target closes the open DialContext connection.
+	_, port, _ := net.SplitHostPort(target)
+	rejectPort, err := ParseRules([]string{"DST-PORT," + port + ",REJECT"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetRules(rejectPort)
+	viaUp.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := viaUp.Read(buf); err == nil {
+		t.Fatal("DialContext conn survived rejecting SetRules")
+	}
+	viaUp.Close()
+
+	// Context cancellation during a hanging upstream CONNECT returns promptly
+	// without counting as a proxy refusal or overwriting LastError.
+	s.SetRules(nil)
+	stallLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stallLn.Close() })
+	stallAccepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := stallLn.Accept(); err == nil {
+			stallAccepted <- c
+		}
+	}()
+	t.Cleanup(func() {
+		select {
+		case c := <-stallAccepted:
+			c.Close()
+		default:
+		}
+	})
+
+	s.SetRoute("main", Route{Proxy: "http://" + stallLn.Addr().String()})
+	beforeCancel, _ := s.Stats("main")
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err = s.DialContext(ctx, "main", target)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled DialContext err = %v, want context.Canceled", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("cancelled DialContext took %v, want prompt cancel", elapsed)
+	}
+	afterCancel, _ := s.Stats("main")
+	if afterCancel.Refused != beforeCancel.Refused || afterCancel.LastError != "" {
+		t.Fatalf("context.Canceled polluted stats: %+v", afterCancel)
+	}
+
+	// Forget closes open DialContext tunnels.
+	s.SetRoute("main", Route{Direct: true})
+	c2, err := s.DialContext(context.Background(), "main", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Forget("main")
+	c2.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c2.Read(buf); err == nil {
+		t.Fatal("DialContext conn survived Forget")
+	}
+	c2.Close()
+}
+
+func TestBufferedReadHeadPipelinedAndLimits(t *testing.T) {
+	// Upstream proxy that writes a >4 KiB header line (forcing bufio.ErrBufferFull)
+	// and immediately pipelines server-speaks-first bytes in the same write.
+	longHeader := "X-Pad: " + strings.Repeat("a", 5000) + "\r\n"
+	pipelined := "SERVER-HELLO\n"
+
+	startCustomProxy := func(replyHead string, followEcho bool) string {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					r := bufio.NewReader(conn)
+					if _, err := http.ReadRequest(r); err != nil {
+						return
+					}
+					_, _ = io.WriteString(conn, replyHead)
+					if !followEcho {
+						return
+					}
+					scanner := bufio.NewScanner(r)
+					for scanner.Scan() {
+						fmt.Fprintf(conn, "echo: %s\n", scanner.Text())
+					}
+				}(c)
+			}
+		}()
+		return ln.Addr().String()
+	}
+
+	s := newServer(t)
+	proxyURL := s.Register("main")
+
+	goodProxy := startCustomProxy("HTTP/1.1 200 Connection established\r\n"+longHeader+"\r\n"+pipelined, true)
+	s.SetRoute("main", Route{Proxy: "http://" + goodProxy})
+
+	// 1. Verify via DialContext (bufferedConn.Read path).
+	c, err := s.DialContext(context.Background(), "main", "example.test:443")
+	if err != nil {
+		t.Fatalf("DialContext with long header + pipelined bytes: %v", err)
+	}
+	br := bufio.NewReader(c)
+	greeting, err := br.ReadString('\n')
+	if err != nil || greeting != pipelined {
+		t.Fatalf("DialContext greeting = %q, %v; want %q", greeting, err, pipelined)
+	}
+	if got := roundTrip(t, c, br, "after-buffer"); got != "echo: after-buffer" {
+		t.Fatalf("DialContext after-buffer = %q", got)
+	}
+	c.Close()
+
+	// 2. Verify via loopback CONNECT proxy (bufferedConn.WriteTo -> splice path).
+	c2, r2, status := dialVia(t, proxyURL, "example.test:443")
+	if status != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", status)
+	}
+	greeting2, err := r2.ReadString('\n')
+	if err != nil || greeting2 != pipelined {
+		t.Fatalf("CONNECT greeting = %q, %v; want %q", greeting2, err, pipelined)
+	}
+	if got := roundTrip(t, c2, r2, "after-splice"); got != "echo: after-splice" {
+		t.Fatalf("CONNECT after-splice = %q", got)
+	}
+	c2.Close()
+
+	// 3. Oversized (>16 KiB) response head is rejected.
+	hugeProxy := startCustomProxy("HTTP/1.1 200 OK\r\nX-Big: "+strings.Repeat("b", maxHeadBytes+100)+"\r\n\r\n", false)
+	s.SetRoute("main", Route{Proxy: "http://" + hugeProxy})
+	if _, err := s.DialContext(context.Background(), "main", "example.test:443"); err == nil || !strings.Contains(err.Error(), "reply head too long") {
+		t.Fatalf("oversized head err = %v, want reply head too long", err)
 	}
 }

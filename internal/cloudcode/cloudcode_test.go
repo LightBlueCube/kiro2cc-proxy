@@ -1,7 +1,6 @@
 package cloudcode
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -119,7 +118,11 @@ func TestRegisterTransportConfig(t *testing.T) {
 	}
 	defer srv.Close()
 
-	if _, err := srv.Register("main", "http://127.0.0.1:1", nil, nil, nil, nil); err != nil {
+	if _, err := srv.Register("main", nil, nil, nil, nil, nil); err == nil {
+		t.Fatal("nil dialer succeeded, want error")
+	}
+
+	if _, err := srv.Register("main", (&net.Dialer{}).DialContext, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -127,6 +130,9 @@ func TestRegisterTransportConfig(t *testing.T) {
 	tr := srv.accounts["main"].transport
 	srv.mu.Unlock()
 
+	if tr.Proxy != nil {
+		t.Fatal("Proxy is non-nil, want direct in-process DialContext")
+	}
 	if tr.DialContext == nil {
 		t.Fatal("DialContext is nil")
 	}
@@ -216,14 +222,13 @@ func runHTTP2GoAwayRetryCase(t *testing.T, path, reqBody, respBody string, genCa
 	server2.StartTLS()
 	defer server2.Close()
 
-	// Local CONNECT proxy whose first tunnel goes to server1 (holding its
-	// GOAWAY frame until request #2 has written its body onto tunnel #1) and
-	// whose second tunnel goes to server2 for Go's HTTP/2 retry path.
+	// Relay for connection #1 so we can hold server1's GOAWAY frame until
+	// request #2 has written its request body onto connection #1, then release
+	// GOAWAY to force Go's HTTP/2 retry path.
 	relayLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var dialCount atomic.Int32
 	var holdServer, watchClient atomic.Bool
 	sawGoAway := make(chan struct{}, 1)
 	sawClientWrite := make(chan struct{}, 1)
@@ -251,90 +256,63 @@ func runHTTP2GoAwayRetryCase(t *testing.T, path, reqBody, respBody string, genCa
 	server1Addr := server1.Listener.Addr().String()
 	server2Addr := server2.Listener.Addr().String()
 	go func() {
-		for {
-			client, err := relayLn.Accept()
-			if err != nil {
-				return
-			}
-			trackConn(client)
-			go func() {
-				defer client.Close()
-				br := bufio.NewReader(client)
-				req, err := http.ReadRequest(br)
-				if err != nil || req.Method != http.MethodConnect {
-					return
+		client, err := relayLn.Accept()
+		if err != nil {
+			return
+		}
+		trackConn(client)
+		defer client.Close()
+		target, err := net.Dial("tcp", server1Addr)
+		if err != nil {
+			return
+		}
+		trackConn(target)
+		defer target.Close()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			buf := make([]byte, 4096)
+			for {
+				n, err := client.Read(buf)
+				if n > 0 {
+					if watchClient.Load() {
+						select {
+						case sawClientWrite <- struct{}{}:
+						default:
+						}
+					}
+					if _, werr := target.Write(buf[:n]); werr != nil {
+						return
+					}
 				}
-				n := dialCount.Add(1)
-				targetAddr := server2Addr
-				if n == 1 {
-					targetAddr = server1Addr
-				}
-				target, err := net.Dial("tcp", targetAddr)
 				if err != nil {
 					return
 				}
-				trackConn(target)
-				defer target.Close()
-				if _, err := io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
-					return
-				}
-				if n != 1 {
-					done := make(chan struct{})
-					go func() {
-						defer close(done)
-						_, _ = io.Copy(target, br)
-					}()
-					_, _ = io.Copy(client, target)
-					<-done
-					return
-				}
+			}
+		}()
 
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					buf := make([]byte, 4096)
-					for {
-						n, err := br.Read(buf)
-						if n > 0 {
-							if watchClient.Load() {
-								select {
-								case sawClientWrite <- struct{}{}:
-								default:
-								}
-							}
-							if _, werr := target.Write(buf[:n]); werr != nil {
-								return
-							}
-						}
-						if err != nil {
-							return
-						}
+		buf := make([]byte, 4096)
+		for {
+			n, err := target.Read(buf)
+			if n > 0 {
+				chunk := append([]byte(nil), buf[:n]...)
+				if holdServer.Load() {
+					select {
+					case sawGoAway <- struct{}{}:
+					default:
 					}
-				}()
-
-				buf := make([]byte, 4096)
-				for {
-					n, err := target.Read(buf)
-					if n > 0 {
-						chunk := append([]byte(nil), buf[:n]...)
-						if holdServer.Load() {
-							select {
-							case sawGoAway <- struct{}{}:
-							default:
-							}
-							<-releaseGoAway
-						}
-						if _, werr := client.Write(chunk); werr != nil {
-							break
-						}
-					}
-					if err != nil {
-						break
-					}
+					<-releaseGoAway
 				}
-				<-done
-			}()
+				if _, werr := client.Write(chunk); werr != nil {
+					break
+				}
+			}
+			if err != nil {
+				break
+			}
 		}
+		<-done
 	}()
 
 	srv, err := Start(server1.URL, slog.New(slog.DiscardHandler))
@@ -343,10 +321,19 @@ func runHTTP2GoAwayRetryCase(t *testing.T, path, reqBody, respBody string, genCa
 	}
 	defer srv.Close()
 
+	var dialCount atomic.Int32
+	relayAddr := relayLn.Addr().String()
+	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		if dialCount.Add(1) == 1 {
+			return (&net.Dialer{}).DialContext(ctx, network, relayAddr)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, server2Addr)
+	}
+
 	var callMu sync.Mutex
 	var reported int
 	var reportedErr *CallError
-	endpoint, err := srv.Register("main", "http://"+relayLn.Addr().String(), nil, nil, nil, func(session, model string, err *CallError) bool {
+	endpoint, err := srv.Register("main", dial, nil, nil, nil, func(session, model string, err *CallError) bool {
 		callMu.Lock()
 		reported++
 		reportedErr = err

@@ -1,13 +1,13 @@
-// Package egress is the loopback HTTP proxy every agy process uses for
-// its outbound traffic. Each account authenticates with its own token;
-// its connections go through the account's route: an upstream HTTP proxy,
-// a direct connection (only when the admin allows it), or nowhere. A
-// missing proxy setting therefore refuses connections instead of quietly
-// connecting directly.
+// Package egress is the outbound router every agy process (via its loopback
+// HTTP CONNECT proxy) and in-process Cloud Code proxy (via DialContext) use.
+// Each account's connections go through its route: an upstream HTTP proxy,
+// a direct connection (only when the admin allows it), or nowhere. A missing
+// proxy setting therefore refuses connections instead of quietly connecting
+// directly.
 //
-//	agy ──CONNECT host:443, Basic account:token──▶ egress ──▶ upstream proxy ──▶ host
-//	                                                     └──▶ host            (direct, if allowed)
-//	                                                     └──▶ 403             (no route)
+//	agy       ──CONNECT host:443, Basic account:token──▶ egress ──▶ upstream proxy ──▶ host
+//	cloudcode ──DialContext(ctx, account, host:443)────▶   │    └──▶ host            (direct, if allowed)
+//	                                                       └──▶ 403 / error          (no route)
 //
 // agy 1.5.3 sends all its traffic through HTTPS_PROXY with CONNECT and
 // passes the URL's user info as Proxy-Authorization (verified).
@@ -15,7 +15,7 @@ package egress
 
 import (
 	"bufio"
-	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,8 +37,12 @@ const (
 	dialTimeout = 15 * time.Second
 	// headTimeout bounds reading a CONNECT request or an upstream reply.
 	headTimeout = 15 * time.Second
+	// maxHeadBytes caps an upstream proxy's CONNECT response head.
+	maxHeadBytes = 16 << 10
 	// recentHosts is how many distinct hosts an account's stats keep.
 	recentHosts = 20
+	// noRouteReason is reported when an account has no proxy and direct is off.
+	noRouteReason = "no proxy configured for the account, no fallback proxy, and direct connections are not allowed"
 )
 
 // Route is where an account's connections go. The zero Route refuses
@@ -53,7 +58,34 @@ type Route struct {
 // Refused reports whether the route lets no connection out.
 func (r Route) Refused() bool { return r.Proxy == "" && !r.Direct }
 
-// Server is the loopback proxy shared by all accounts.
+// compiledRoute pre-parses Route.Proxy once on SetRoute / ParseRules so
+// connection handshakes do not repeat url.Parse and base64 encoding.
+type compiledRoute struct {
+	Route
+	proxyHost string
+	proxyAuth string // "" or "Proxy-Authorization: Basic <b64>\r\n"
+	parseErr  error
+}
+
+func compileRoute(r Route) compiledRoute {
+	cr := compiledRoute{Route: r}
+	if r.Proxy == "" {
+		return cr
+	}
+	u, err := url.Parse(r.Proxy)
+	if err != nil {
+		cr.parseErr = err
+		return cr
+	}
+	cr.proxyHost = u.Host
+	if u.User != nil {
+		password, _ := u.User.Password()
+		cr.proxyAuth = "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(u.User.Username()+":"+password)) + "\r\n"
+	}
+	return cr
+}
+
+// Server is the loopback proxy and in-process dialer shared by all accounts.
 type Server struct {
 	log      *slog.Logger
 	listener net.Listener
@@ -61,15 +93,19 @@ type Server struct {
 	mu       sync.Mutex
 	accounts map[string]*account
 	rules    []Rule
+	rulesVer uint64
 }
 
 type account struct {
-	name  string
-	token string
-	route Route
+	name     string
+	token    string
+	route    compiledRoute
+	routeVer uint64
 	// tunnels are the open connections; route or rule changes close stale ones.
-	tunnels map[*tunnel]struct{}
-	stats   Stats
+	tunnels  map[*tunnel]struct{}
+	bytesOut atomic.Int64
+	bytesIn  atomic.Int64
+	stats    Stats
 }
 
 type tunnel struct {
@@ -79,7 +115,9 @@ type tunnel struct {
 }
 
 func (t *tunnel) close() {
-	t.client.Close()
+	if t.client != nil {
+		t.client.Close()
+	}
 	t.upstream.Close()
 }
 
@@ -131,7 +169,7 @@ func (s *Server) Register(name string) string {
 	a := s.accounts[name]
 	if a == nil {
 		a = &account{name: name, token: rand.Text(), tunnels: map[*tunnel]struct{}{}}
-		a.stats.Route = describe(a.route)
+		a.stats.Route = describe(a.route.Route)
 		s.accounts[name] = a
 	}
 	return (&url.URL{Scheme: "http", User: url.UserPassword(name, a.token), Host: s.listener.Addr().String()}).String()
@@ -148,15 +186,18 @@ func (s *Server) Forget(name string) {
 }
 
 // SetRoute changes where the account's connections go. Open tunnels whose
-// effective route changed are closed so agy reconnects through the new one.
+// effective route changed are closed so agy and Cloud Code reconnect through
+// the new one.
 func (s *Server) SetRoute(name string, route Route) {
+	compiled := compileRoute(route)
 	s.mu.Lock()
 	a := s.accounts[name]
-	if a == nil || a.route == route {
+	if a == nil || a.route.Route == route {
 		s.mu.Unlock()
 		return
 	}
-	a.route = route
+	a.route = compiled
+	a.routeVer++
 	a.stats.Route = describe(route)
 	a.stats.LastError = ""
 	a.stats.LastErrorAt = time.Time{}
@@ -175,6 +216,7 @@ func (s *Server) SetRules(rules []Rule) {
 		return
 	}
 	s.rules = slices.Clone(rules)
+	s.rulesVer++
 	var stale []*tunnel
 	for _, a := range s.accounts {
 		stale = append(stale, s.takeStaleTunnels(a)...)
@@ -192,7 +234,7 @@ func (s *Server) takeStaleTunnels(a *account) []*tunnel {
 	var stale []*tunnel
 	for t := range a.tunnels {
 		now := resolve(s.rules, a.route, t.target)
-		if now.reject || now.route.Refused() || now.route != t.route {
+		if now.reject || now.route.Refused() || now.route.Route != t.route {
 			stale = append(stale, t)
 			delete(a.tunnels, t)
 		}
@@ -210,8 +252,76 @@ func (s *Server) Stats(name string) (Stats, bool) {
 	}
 	st := a.stats
 	st.Open = len(a.tunnels)
+	st.BytesOut = a.bytesOut.Load()
+	st.BytesIn = a.bytesIn.Load()
 	st.Hosts = slices.Clone(st.Hosts)
 	return st, true
+}
+
+// DialContext opens an outbound TCP connection for account to target
+// ("host:port") following the account's egress route and global rules.
+// The returned connection is tracked and closed when the account's route,
+// rules, or registration changes; bytes read and written update Stats live.
+func (s *Server) DialContext(ctx context.Context, account, target string) (net.Conn, error) {
+	a, dec, rulesVer, routeVer, ok := s.decide(account, target)
+	if !ok {
+		return nil, fmt.Errorf("unknown egress account %q", account)
+	}
+	if dec.reject {
+		return nil, fmt.Errorf("egress rule rejected %s: %s", target, dec.rule)
+	}
+	if dec.route.Refused() {
+		s.fail(a, target, noRouteReason)
+		return nil, fmt.Errorf("%s: %s", target, noRouteReason)
+	}
+	upstream, err := dialRoute(ctx, dec.route, target)
+	if err != nil {
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			s.fail(a, target, err.Error())
+		}
+		return nil, err
+	}
+	t := &tunnel{target: target, route: dec.route.Route, upstream: upstream}
+	if !s.open(a, t, dec.host, rulesVer, routeVer) {
+		t.close()
+		return nil, fmt.Errorf("egress route for %s changed while dialing", target)
+	}
+	return &trackedConn{Conn: upstream, server: s, account: a, tunnel: t}, nil
+}
+
+// trackedConn accounts bytes in real time for in-process DialContext tunnels
+// and unregisters the tunnel on Close.
+type trackedConn struct {
+	net.Conn
+	server  *Server
+	account *account
+	tunnel  *tunnel
+	once    sync.Once
+}
+
+func (c *trackedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.account.bytesIn.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *trackedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.account.bytesOut.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *trackedConn) Close() error {
+	var err error
+	c.once.Do(func() {
+		err = c.Conn.Close()
+		c.server.closed(c.account.name, c.tunnel, 0, 0)
+	})
+	return err
 }
 
 func (a *account) takeTunnels() []*tunnel {
@@ -279,7 +389,11 @@ func (s *Server) handle(client net.Conn) {
 		return
 	}
 	target := req.Host
-	dec := s.decide(a, target)
+	a, dec, rulesVer, routeVer, ok := s.decide(a.name, target)
+	if !ok {
+		reply(client, http.StatusProxyAuthRequired, "Proxy-Authenticate: Basic realm=\"proxy\"\r\n")
+		return
+	}
 	if dec.reject {
 		if dec.drop {
 			client.Close()
@@ -289,12 +403,12 @@ func (s *Server) handle(client net.Conn) {
 		return
 	}
 	if dec.route.Refused() {
-		s.fail(a, target, "no proxy configured for the account, no fallback proxy, and direct connections are not allowed")
+		s.fail(a, target, noRouteReason)
 		reply(client, http.StatusForbidden, "")
 		return
 	}
 
-	upstream, err := dialRoute(dec.route, target)
+	upstream, err := dialRoute(context.Background(), dec.route, target)
 	if err != nil {
 		s.fail(a, target, err.Error())
 		reply(client, http.StatusBadGateway, "")
@@ -307,8 +421,8 @@ func (s *Server) handle(client net.Conn) {
 	}
 	client.SetDeadline(time.Time{})
 
-	t := &tunnel{target: target, route: dec.route, client: client, upstream: upstream}
-	if !s.open(a.name, t) {
+	t := &tunnel{target: target, route: dec.route.Route, client: client, upstream: upstream}
+	if !s.open(a, t, dec.host, rulesVer, routeVer) {
 		t.close() // the route or rules changed while dialing; agy reconnects
 		return
 	}
@@ -340,18 +454,31 @@ func (s *Server) authenticate(req *http.Request) (*account, bool) {
 	return a, true
 }
 
-func (s *Server) decide(a *account, target string) decision {
+// decide evaluates global rules and the account's route outside s.mu using an
+// immutable snapshot of s.rules, returning the versions observed so open can
+// skip re-evaluation when nothing changed during dialing.
+func (s *Server) decide(name, target string) (*account, decision, uint64, uint64, bool) {
 	s.mu.Lock()
-	dec := resolve(s.rules, a.route, target)
-	if dec.reject {
-		a.stats.Rejected++
-		a.stats.Hosts = touchHost(a.stats.Hosts, parseTarget(target).hostLabel(), time.Now(), true)
+	a := s.accounts[name]
+	if a == nil {
+		s.mu.Unlock()
+		return nil, decision{}, 0, 0, false
 	}
+	rules, rulesVer := s.rules, s.rulesVer
+	route, routeVer := a.route, a.routeVer
 	s.mu.Unlock()
+
+	dec := resolve(rules, route, target)
 	if dec.reject {
+		s.mu.Lock()
+		if s.accounts[name] == a {
+			a.stats.Rejected++
+			a.stats.Hosts = touchHost(a.stats.Hosts, dec.host, time.Now(), true)
+		}
+		s.mu.Unlock()
 		s.log.Debug("egress connection rejected by rule", "account", a.name, "target", target, "rule", dec.rule)
 	}
-	return dec
+	return a, dec, rulesVer, routeVer, true
 }
 
 func basicAuth(header string) (user, password string, ok bool) {
@@ -368,20 +495,21 @@ func basicAuth(header string) (user, password string, ok bool) {
 
 // open records a tunnel; it reports false when the account is gone or its
 // effective route changed while dialing.
-func (s *Server) open(name string, t *tunnel) bool {
+func (s *Server) open(a *account, t *tunnel, host string, rulesVer, routeVer uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a := s.accounts[name]
-	if a == nil {
+	if s.accounts[a.name] != a {
 		return false
 	}
-	now := resolve(s.rules, a.route, t.target)
-	if now.reject || now.route != t.route {
-		return false
+	if s.rulesVer != rulesVer || a.routeVer != routeVer {
+		now := resolve(s.rules, a.route, t.target)
+		if now.reject || now.route.Route != t.route {
+			return false
+		}
 	}
 	a.tunnels[t] = struct{}{}
 	a.stats.Connections++
-	a.stats.Hosts = touchHost(a.stats.Hosts, parseTarget(t.target).hostLabel(), time.Now(), false)
+	a.stats.Hosts = touchHost(a.stats.Hosts, host, time.Now(), false)
 	return true
 }
 
@@ -393,8 +521,12 @@ func (s *Server) closed(name string, t *tunnel, out, in int64) {
 		return
 	}
 	delete(a.tunnels, t)
-	a.stats.BytesOut += out
-	a.stats.BytesIn += in
+	if out > 0 {
+		a.bytesOut.Add(out)
+	}
+	if in > 0 {
+		a.bytesIn.Add(in)
+	}
 }
 
 func (s *Server) fail(a *account, target, reason string) {
@@ -431,66 +563,131 @@ func reply(conn net.Conn, status int, headers string) {
 }
 
 // dialRoute connects to target directly or through the upstream proxy.
-func dialRoute(route Route, target string) (net.Conn, error) {
+func dialRoute(ctx context.Context, route compiledRoute, target string) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: dialTimeout}
 	if route.Direct {
-		conn, err := net.DialTimeout("tcp", target, dialTimeout)
+		conn, err := dialer.DialContext(ctx, "tcp", target)
 		if err != nil {
 			return nil, fmt.Errorf("direct connection failed: %w", err)
 		}
 		return conn, nil
 	}
-	proxy, err := url.Parse(route.Proxy)
-	if err != nil {
-		return nil, fmt.Errorf("upstream proxy URL: %w", err)
+	if route.parseErr != nil {
+		return nil, fmt.Errorf("upstream proxy URL: %w", route.parseErr)
 	}
-	conn, err := net.DialTimeout("tcp", proxy.Host, dialTimeout)
+	conn, err := dialer.DialContext(ctx, "tcp", route.proxyHost)
 	if err != nil {
-		return nil, fmt.Errorf("upstream proxy %s unreachable: %w", proxy.Host, err)
+		return nil, fmt.Errorf("upstream proxy %s unreachable: %w", route.proxyHost, err)
 	}
-	if err := connectThrough(conn, proxy, target); err != nil {
+	tunConn, err := connectThrough(ctx, conn, route, target)
+	if err != nil {
 		conn.Close()
 		return nil, err
+	}
+	return tunConn, nil
+}
+
+// connectThrough opens a CONNECT tunnel to target over conn.
+func connectThrough(ctx context.Context, conn net.Conn, route compiledRoute, target string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("upstream proxy %s: %w", route.proxyHost, err)
+	}
+	deadline := time.Now().Add(headTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
+
+	head := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n" + route.proxyAuth + "\r\n"
+	if _, err := io.WriteString(conn, head); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("upstream proxy %s: %w", route.proxyHost, ctxErr)
+		}
+		return nil, fmt.Errorf("upstream proxy %s: %w", route.proxyHost, err)
+	}
+	br := bufio.NewReader(conn)
+	status, err := readHead(br)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("upstream proxy %s: %w", route.proxyHost, ctxErr)
+		}
+		return nil, fmt.Errorf("upstream proxy %s: %w", route.proxyHost, err)
+	}
+	if !strings.HasPrefix(status, "HTTP/1.1 200") && !strings.HasPrefix(status, "HTTP/1.0 200") {
+		return nil, fmt.Errorf("upstream proxy %s refused CONNECT %s: %s", route.proxyHost, target, status)
+	}
+	if !stop() {
+		// Context cancelled concurrently; do not hand back a conn whose
+		// deadline may have been tripped by the AfterFunc callback.
+		return nil, fmt.Errorf("upstream proxy %s: %w", route.proxyHost, ctx.Err())
+	}
+	_ = conn.SetDeadline(time.Time{})
+	if br.Buffered() > 0 {
+		return &bufferedConn{Conn: conn, br: br}, nil
 	}
 	return conn, nil
 }
 
-// connectThrough opens a CONNECT tunnel to target over conn.
-func connectThrough(conn net.Conn, proxy *url.URL, target string) error {
-	conn.SetDeadline(time.Now().Add(headTimeout))
-	defer conn.SetDeadline(time.Time{})
-	head := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", target, target)
-	if proxy.User != nil {
-		password, _ := proxy.User.Password()
-		head += "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(proxy.User.Username()+":"+password)) + "\r\n"
-	}
-	if _, err := io.WriteString(conn, head+"\r\n"); err != nil {
-		return fmt.Errorf("upstream proxy %s: %w", proxy.Host, err)
-	}
-	// Read the reply byte by byte up to its blank line: a buffered reader
-	// could swallow the first bytes of the tunnel.
-	status, err := readHead(conn)
-	if err != nil {
-		return fmt.Errorf("upstream proxy %s: %w", proxy.Host, err)
-	}
-	if !strings.HasPrefix(status, "HTTP/1.1 200") && !strings.HasPrefix(status, "HTTP/1.0 200") {
-		return fmt.Errorf("upstream proxy %s refused CONNECT %s: %s", proxy.Host, target, status)
-	}
-	return nil
-}
-
-// readHead reads an HTTP response head and returns its status line.
-func readHead(conn net.Conn) (string, error) {
-	var head []byte
-	one := make([]byte, 1)
-	for !bytes.HasSuffix(head, []byte("\r\n\r\n")) {
-		if len(head) > 16<<10 {
+// readHead reads an HTTP response head up to its blank line and returns the
+// status line. Callers must drain any bytes left buffered in br.
+func readHead(br *bufio.Reader) (string, error) {
+	var status strings.Builder
+	firstLine := true
+	total := 0
+	lineLen := 0
+	for {
+		frag, err := br.ReadSlice('\n')
+		total += len(frag)
+		if total > maxHeadBytes {
 			return "", errors.New("reply head too long")
 		}
-		if _, err := conn.Read(one); err != nil {
+		if firstLine {
+			status.Write(frag)
+		}
+		lineLen += len(frag)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
 			return "", err
 		}
-		head = append(head, one[0])
+		isBlank := (lineLen == 2 && frag[0] == '\r' && frag[1] == '\n') || (lineLen == 1 && frag[0] == '\n')
+		if !firstLine && isBlank {
+			return strings.TrimRight(status.String(), "\r\n"), nil
+		}
+		firstLine = false
+		lineLen = 0
 	}
-	status, _, _ := strings.Cut(string(head), "\r\n")
-	return status, nil
+}
+
+// bufferedConn drains bytes already buffered in br by connectThrough before
+// handing reads and splice(2) transfers directly to the underlying net.Conn.
+type bufferedConn struct {
+	net.Conn
+	br *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	if c.br != nil {
+		if c.br.Buffered() > 0 {
+			return c.br.Read(p)
+		}
+		c.br = nil
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *bufferedConn) WriteTo(w io.Writer) (int64, error) {
+	if c.br != nil {
+		br := c.br
+		c.br = nil
+		return br.WriteTo(w)
+	}
+	return io.Copy(w, c.Conn)
+}
+
+func (c *bufferedConn) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(c.Conn, r)
 }
