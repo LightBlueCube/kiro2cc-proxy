@@ -275,6 +275,74 @@ func TestHasPrivateFileModeSetup(t *testing.T) {
 	}
 }
 
+func TestMatchSendRecoveryMessage(t *testing.T) {
+	// Exact tail shape of agy 1.5.3 cortex.(*CascadeManager).sendRecoveryMessage:
+	//   entry prologue ...; call fmt.Sprintf; ...; call fmt.Sprintf; ...;
+	//   call messages.(*Client).Send; test rax, rax; je epilogue;
+	//   ... errorreport.ReportErrorContext ...; leave; ret
+	prologue := "4c 8d 64 24 f0 4d 3b 66 10 76 30 55 48 89 e5 " // 15 bytes (0x00..0x0e)
+	sprintf1 := "e8 00 00 00 00 "                               // offset 0x0f (5 bytes)
+	sprintf2 := "e8 00 00 00 00 "                               // offset 0x14 (5 bytes)
+	sendCall := "e8 00 00 00 00 "                               // offset 0x19 (5 bytes)
+
+	const (
+		sprintf1At = 0x0f
+		sprintf2At = 0x14
+		sendAt     = 0x19
+	)
+
+	t.Run("matches_1_5_3_leave_ret_and_rewrites_entry", func(t *testing.T) {
+		// After sendCall (0x1e): test rax,rax (3B) + je +0x05 (2B) -> 0x23+5 = 0x28 (leave; ret).
+		tail := "48 85 c0 74 05 e8 00 00 00 00 c9 c3"
+		body := hexBytes(t, prologue+sprintf1+sprintf2+sendCall+tail)
+		hits := matchSendRecoveryMessage(body, []int{sprintf1At, sprintf2At}, []int{sendAt})
+		if len(hits) != 1 {
+			t.Fatalf("got %d matches, want 1", len(hits))
+		}
+		if err := hits[0](); err != nil {
+			t.Fatalf("rewrite error: %v", err)
+		}
+		if !bytes.Equal(body[:len(retZeroX64)], retZeroX64) {
+			t.Fatalf("entry bytes = % x, want % x", body[:len(retZeroX64)], retZeroX64)
+		}
+	})
+
+	t.Run("matches_align_nop_and_add_rsp_pop_rbp_epilogue", func(t *testing.T) {
+		// 2-byte align NOP after call, then test rax,rax + je +0x05 -> add rsp,0x10; pop rbp; ret.
+		tail := "66 90 48 85 c0 74 05 e8 00 00 00 00 48 83 c4 10 5d c3"
+		body := hexBytes(t, prologue+sprintf1+sprintf2+sendCall+tail)
+		hits := matchSendRecoveryMessage(body, []int{sprintf1At, sprintf2At}, []int{sendAt})
+		if len(hits) != 1 {
+			t.Fatalf("got %d matches, want 1", len(hits))
+		}
+	})
+
+	t.Run("rejects_wrong_sprintf_count", func(t *testing.T) {
+		tail := "48 85 c0 74 05 e8 00 00 00 00 c9 c3"
+		body := hexBytes(t, prologue+sprintf1+sprintf2+sendCall+tail)
+		if hits := matchSendRecoveryMessage(body, []int{sprintf1At}, []int{sendAt}); len(hits) != 0 {
+			t.Fatalf("got %d matches with 1 fmt.Sprintf call, want 0", len(hits))
+		}
+	})
+
+	t.Run("rejects_wrong_send_count", func(t *testing.T) {
+		tail := "48 85 c0 74 05 e8 00 00 00 00 c9 c3"
+		body := hexBytes(t, prologue+sprintf1+sprintf2+sendCall+tail)
+		if hits := matchSendRecoveryMessage(body, []int{sprintf1At, sprintf2At}, []int{sendAt, sendAt}); len(hits) != 0 {
+			t.Fatalf("got %d matches with 2 Send calls, want 0", len(hits))
+		}
+	})
+
+	t.Run("rejects_nonzero_return_before_epilogue", func(t *testing.T) {
+		// je lands on `mov eax, 1; leave; ret` instead of directly on epilogue.
+		tail := "48 85 c0 74 05 e8 00 00 00 00 b8 01 00 00 00 c9 c3"
+		body := hexBytes(t, prologue+sprintf1+sprintf2+sendCall+tail)
+		if hits := matchSendRecoveryMessage(body, []int{sprintf1At, sprintf2At}, []int{sendAt}); len(hits) != 0 {
+			t.Fatalf("got %d matches when je lands before mov eax,1, want 0", len(hits))
+		}
+	})
+}
+
 // TestPinnedBuild runs against a real agy: AGYBIN_TEST_BIN=/path/antigravity.
 func TestPinnedBuild(t *testing.T) {
 	src := os.Getenv("AGYBIN_TEST_BIN")

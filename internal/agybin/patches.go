@@ -34,8 +34,11 @@ const (
 	gateKindsPreScanWindow      = 48
 	writeFilePermPreScanWindow  = 32
 	morestackPrologueScanWindow = 24
+	recoveryEpilogueWindow      = 16
+	recoveryNoticeBranches      = 2
 	maxStepLoadSlotBytes        = 32
 	zeroReturnPatchSize         = 7 // xor eax, eax (2) + jmp rel32 (5)
+	callRel32Size               = 5
 )
 
 // Trailing package-qualified Go symbol names resolved uniquely via pclntab.
@@ -69,6 +72,9 @@ const (
 	fnCLIFileTokenSaveUserTier        = "auth.(*cliFileTokenStorage).SaveUserTier"
 	fnFileTokenUpdate                 = "codeassistclient.(*fileTokenStorage).UpdateStoredToken"
 	fnACPRememberMethod               = "acpauth.RememberMethod"
+	fnSendRecoveryMessage             = "cortex.(*CascadeManager).sendRecoveryMessage"
+	fnFmtSprintf                      = "fmt.Sprintf"
+	fnMessagesClientSend              = "messages.(*Client).Send"
 )
 
 // x86-64 integer register numbers used by structural matchers and ABI checks.
@@ -87,6 +93,7 @@ const (
 
 var (
 	retTrueX64  = []byte{0xb8, 0x01, 0x00, 0x00, 0x00, opRet} // mov eax, 1; ret
+	retZeroX64  = []byte{0x31, 0xc0, 0x31, 0xdb, opRet}       // xor eax, eax; xor ebx, ebx; ret
 	testBLBLNop = []byte{0x84, 0xdb, opNOP}                   // test bl, bl; nop
 	testALAL    = []byte{0x84, 0xc0}                          // test al, al
 	xorEDIEDI   = []byte{0x31, 0xff}                          // xor edi, edi
@@ -262,6 +269,50 @@ var patches = []patch{
 			{function: fnCLIFileTokenSaveUserTier, locate: locateAtomicAuthWrite},
 			{function: fnFileTokenUpdate, locate: locateAtomicAuthWrite},
 			{function: fnACPRememberMethod, locate: locateAtomicAuthWrite},
+		},
+	},
+	{
+		// Suppress the "<SYSTEM_MESSAGE> ... [Notice] All your (subagents and )?
+		// background tasks have been stopped due to server restart..." notice
+		// injected after a worker restart. Under --process-per-session, closing
+		// an idle worker and later reopening the session (session/resume or
+		// session/load) runs cortex.(*CascadeManager).processLoadedTrajectory,
+		// which unconditionally sets runState's deferred-recovery flag ([rs+0xc0])
+		// whenever traj.NumSteps() > 0. On the next prompt, executeOne calls
+		// maybeSendDeferredRecoveryMessage -> sendRecoveryMessage ->
+		// messages.(*Client).Send("system", ...), persisting a SYSTEM_MESSAGE
+		// step into conversations/<id>.db and appending <SYSTEM_MESSAGE> to the
+		// model prompt (shared by both cortex and oneharness executors). The
+		// relay's custom agent disables agy's native subagents and background
+		// tasks, so this notice only misleads the model.
+		//
+		// Fix: return early at the entry of cortex.(*CascadeManager).sendRecoveryMessage
+		// via `xor eax, eax; xor ebx, ebx; ret`, while keeping
+		// maybeSendDeferredRecoveryMessage intact so runState's deferred flag is
+		// still consumed and cleared.
+		//
+		// Go amd64 ABIInternal return contract (verified in matchSendRecoveryMessage):
+		//   sendRecoveryMessage(ctx, cascadeID, reason, autoResume, priority)
+		//   has 2 fmt.Sprintf calls (the auto-resume and manual-revive [Notice]
+		//   templates) and 1 messages.(*Client).Send call followed immediately by
+		//   `test rax, rax; je <epilogue>` (jumping straight to epilogue when
+		//   Send returns err == nil, rax == 0), confirming void or nil-error return.
+		//
+		// Future agy migration notes:
+		//   - If fnSendRecoveryMessage is missing (errNoFunction), scan .rodata
+		//     for "[Notice] All your" / "due to server restart" (RIP-relative LEA)
+		//     or direct callers of messages.(*Client).Send to find the renamed or
+		//     relocated helper (also check whether oneharness added its own
+		//     restart-notice producer outside CascadeManager), then add an alias
+		//     or update fnSendRecoveryMessage.
+		//   - If 0 signature matches: check whether upstream changed the number
+		//     of fmt.Sprintf branches (currently 2) or messages.(*Client).Send
+		//     calls (currently 1), or altered the post-Send return path. If
+		//     upstream changed sendRecoveryMessage to return a non-zero value on
+		//     success, re-audit callers in disassembly before patching entry.
+		name: "no-recovery-message",
+		sites: []site{
+			{function: fnSendRecoveryMessage, locate: locateSendRecoveryMessage},
 		},
 	},
 }
@@ -883,4 +934,52 @@ func hasCallToAny(im *image, fn function, names ...string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+func locateSendRecoveryMessage(im *image, fn function) ([]func() error, error) {
+	sprintfCalls, err := im.callsTo(fn, fnFmtSprintf)
+	if err != nil {
+		return nil, err
+	}
+	sendCalls, err := im.callsTo(fn, fnMessagesClientSend)
+	if err != nil {
+		return nil, err
+	}
+	return matchSendRecoveryMessage(fn.body, sprintfCalls, sendCalls), nil
+}
+
+// matchSendRecoveryMessage verifies sendRecoveryMessage's internal call shape
+// and void/nil-error return path before rewriting its entry to return early.
+func matchSendRecoveryMessage(body []byte, sprintfCalls, sendCalls []int) []func() error {
+	hasExpectedCallCounts := len(sprintfCalls) == recoveryNoticeBranches && len(sendCalls) == 1
+	if len(body) < len(retZeroX64) || !hasExpectedCallCounts {
+		return nil
+	}
+
+	sendCallAt := sendCalls[0]
+	if sendCallAt < 0 || sendCallAt+callRel32Size > len(body) {
+		return nil
+	}
+
+	afterSend := skipAlignNOPs(body, sendCallAt+callRel32Size)
+	testReg, testSize, ok := decodeTestRR64(body, afterSend)
+	if !ok || testReg != regRAX {
+		return nil
+	}
+
+	je, ok := decodeJcc(body, afterSend+testSize, ccE)
+	if !ok || je.target < 0 || je.target >= len(body) {
+		return nil
+	}
+
+	target := skipAlignNOPs(body, je.target)
+	epilogue, ok := findEpilogue(body, target, recoveryEpilogueWindow)
+	if !ok || epilogue != target {
+		return nil
+	}
+
+	return []func() error{func() error {
+		copy(body, retZeroX64)
+		return nil
+	}}
 }
