@@ -66,6 +66,7 @@ func (c *Control) SubmitLogin(ctx context.Context, id, code string) (string, err
 	// What Google said about the old sign-in no longer holds.
 	c.cfg.CloudCode.ClearVerification(id)
 	account.SyncCooldowns(nil, time.Time{})
+	account.SetQuotaHints(nil)
 	account.SignedIn()
 	if c.cfg.Monitor != nil {
 		c.cfg.Monitor.CancelAuthRecheck(id)

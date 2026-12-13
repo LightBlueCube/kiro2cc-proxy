@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -546,6 +547,7 @@ func (m *Monitor) sampleLocked(ctx context.Context, account *pool.Account, proc 
 			samples = append(samples, store.QuotaSample{Account: id, At: q.At, Bucket: b.ID, Group: g.Name, Window: b.Window, Remaining: b.Remaining, ResetAt: b.ResetAt})
 		}
 	}
+	account.SetQuotaHints(QuotaHintsFromSamples(samples))
 	applySampleCooldowns(account, prev, q, fetchedAt, mode)
 	if err := m.cfg.Store.AddQuotaSamples(ctx, samples); err != nil {
 		m.cfg.Log.Error("quota samples not stored", "account", name, "err", err)
@@ -585,6 +587,41 @@ const (
 	// newly imported sign-in replacing the previous Google account).
 	cooldownReplace
 )
+
+func isWeeklySample(s store.QuotaSample) bool {
+	if s.Window != "" {
+		return s.Window == "weekly"
+	}
+	_, ok := weeklyBuckets[s.Bucket]
+	return ok || strings.HasSuffix(s.Bucket, "-weekly")
+}
+
+// QuotaHintsFromSamples builds per-group routing quota hints from one account's
+// latest bucket samples.
+func QuotaHintsFromSamples(samples []store.QuotaSample) map[string]pool.QuotaHint {
+	if len(samples) == 0 {
+		return nil
+	}
+	hints := map[string]pool.QuotaHint{}
+	for _, s := range samples {
+		group := BucketGroup(s.Bucket)
+		if group == "" {
+			continue
+		}
+		h := hints[group]
+		h.Buckets = append(h.Buckets, pool.QuotaBucketHint{
+			Remaining: s.Remaining,
+			ResetAt:   s.ResetAt,
+		})
+		if isWeeklySample(s) {
+			h.SampledAt = s.At
+			h.WeeklyResetAt = s.ResetAt
+			h.WeeklyRemaining = s.Remaining
+		}
+		hints[group] = h
+	}
+	return hints
+}
 
 // applySampleCooldowns updates account's quota cooldowns from a fresh sample.
 func applySampleCooldowns(account *pool.Account, prev, cur AccountQuota, fetchedAt time.Time, mode cooldownSyncMode) {

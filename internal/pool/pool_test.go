@@ -3,8 +3,10 @@ package pool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -427,4 +429,184 @@ func TestTryAcquireSlotBypassesUnavailableStates(t *testing.T) {
 	if err := a.TryAcquireSlot(); err == nil {
 		t.Fatal("TryAcquireSlot succeeded on removed account")
 	}
+}
+
+func TestQuotaResetWeightFormulaAndEdgeCases(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	cfg := ResetRouting{Enabled: true, MaxWeight: 5, StopPercent: 10}
+
+	assertClose := func(name string, got, want float64) {
+		t.Helper()
+		if math.Abs(got-want) > 1e-6 {
+			t.Errorf("%s: weight = %.6f, want %.6f", name, got, want)
+		}
+	}
+
+	activeHint := QuotaHint{
+		SampledAt:       now.Add(-time.Hour),
+		WeeklyResetAt:   now.Add(24 * time.Hour),
+		WeeklyRemaining: 0.60,
+	}
+
+	// Disabled or missing weekly reset time stays at 1.0.
+	assertClose("disabled", quotaResetWeight(activeHint, ResetRouting{Enabled: false, MaxWeight: 5, StopPercent: 10}, now), 1.0)
+	assertClose("zero_reset", quotaResetWeight(QuotaHint{}, cfg, now), 1.0)
+
+	// An expired reset_at from an unsampled idle account already refilled to a new 7d cycle.
+	pastHint := activeHint
+	pastHint.WeeklyResetAt = now.Add(-time.Minute)
+	assertClose("past_reset", quotaResetWeight(pastHint, cfg, now), 1.0)
+	atResetHint := activeHint
+	atResetHint.WeeklyResetAt = now
+	assertClose("at_reset", quotaResetWeight(atResetHint, cfg, now), 1.0)
+
+	// An untouched 100% weekly pool (rolling 7d reset timer) stays at 1.0 even days later.
+	sampled := now.Add(-4 * 24 * time.Hour)
+	untouched := QuotaHint{
+		SampledAt:       sampled,
+		WeeklyResetAt:   sampled.Add(7 * 24 * time.Hour),
+		WeeklyRemaining: 1.0,
+	}
+	assertClose("untouched_full_pool", quotaResetWeight(untouched, cfg, now), 1.0)
+
+	// Time curve: c = 168 / (5 - 1) = 42, weight = 210 / (hours_left + 42).
+	for _, tc := range []struct {
+		name      string
+		hoursLeft float64
+		want      float64
+	}{
+		{"7d", 168, 1.0},
+		{"3d", 72, 210.0 / 114.0},
+		{"1d", 24, 210.0 / 66.0},
+		{"6h", 6, 210.0 / 48.0},
+	} {
+		h := activeHint
+		h.WeeklyResetAt = now.Add(time.Duration(tc.hoursLeft * float64(time.Hour)))
+		assertClose(tc.name, quotaResetWeight(h, cfg, now), tc.want)
+	}
+
+	// Low-quota threshold: < 10% in either weekly or active 5h bucket drops back to 1.0.
+	lowWeekly := activeHint
+	lowWeekly.WeeklyRemaining = 0.09
+	assertClose("low_weekly", quotaResetWeight(lowWeekly, cfg, now), 1.0)
+
+	atThreshold := activeHint
+	atThreshold.WeeklyRemaining = 0.10
+	assertClose("at_threshold", quotaResetWeight(atThreshold, cfg, now), 210.0/66.0)
+
+	lowActive5h := activeHint
+	lowActive5h.Buckets = []QuotaBucketHint{
+		{Remaining: 0.60, ResetAt: activeHint.WeeklyResetAt},
+		{Remaining: 0.05, ResetAt: now.Add(2 * time.Hour)},
+	}
+	assertClose("low_active_5h", quotaResetWeight(lowActive5h, cfg, now), 1.0)
+
+	// A 5h bucket whose reset_at already passed no longer blocks boosting.
+	expired5h := activeHint
+	expired5h.Buckets = []QuotaBucketHint{
+		{Remaining: 0.60, ResetAt: activeHint.WeeklyResetAt},
+		{Remaining: 0.05, ResetAt: now.Add(-time.Hour)},
+	}
+	assertClose("expired_5h", quotaResetWeight(expired5h, cfg, now), 210.0/66.0)
+
+	// StopPercent = 0 disables low-quota protection.
+	noStopCfg := ResetRouting{Enabled: true, MaxWeight: 5, StopPercent: 0}
+	assertClose("stop_disabled", quotaResetWeight(lowWeekly, noStopCfg, now), 210.0/66.0)
+}
+
+func TestPickResetRoutingBiasAndPriorityPrecedence(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	p, err := New(Config{
+		TurnsPerAccount: 4,
+		Log:             slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.now = func() time.Time { return now }
+
+	soon, err := p.Add(AccountConfig{ID: "acct-soon", Name: "soon", Home: filepath.Join(dir, "soon")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := p.Add(AccountConfig{ID: "acct-fresh", Name: "fresh", Home: filepath.Join(dir, "fresh")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	soon.SetQuotaHints(map[string]QuotaHint{
+		GroupGemini: {
+			SampledAt:       now.Add(-10 * time.Minute),
+			WeeklyResetAt:   now.Add(24 * time.Hour), // weight = 210/66 = 3.1818
+			WeeklyRemaining: 0.55,
+		},
+	})
+	fresh.SetQuotaHints(map[string]QuotaHint{
+		GroupGemini: {
+			SampledAt:       now.Add(-10 * time.Minute),
+			WeeklyResetAt:   now.Add(7 * 24 * time.Hour),
+			WeeklyRemaining: 1.0, // untouched 100% -> weight = 1.0
+		},
+	})
+
+	countPicks := func(group string) (soonCount int, picks []*Account) {
+		const trials = 1200
+		picks = make([]*Account, trials)
+		for i := range trials {
+			sess := fmt.Sprintf("keyhash\x00conv-%d", i)
+			got, err := p.Pick(sess, group, nil, nil)
+			if err != nil {
+				t.Fatalf("Pick(%d): %v", i, err)
+			}
+			got.Release()
+			picks[i] = got
+			if got == soon {
+				soonCount++
+			}
+		}
+		return soonCount, picks
+	}
+
+	// Disabled by default: ~50/50 split.
+	offSoon, offPicks := countPicks(GroupGemini)
+	if offSoon < 520 || offSoon > 680 {
+		t.Fatalf("disabled soon picks = %d/1200, want ~600", offSoon)
+	}
+
+	// Enabled (max 5x, stop 10%): expected share for soon is 3.1818 / 4.1818 = 76.09% (~913/1200).
+	p.SetResetRouting(ResetRouting{Enabled: true, MaxWeight: 5, StopPercent: 10})
+	onSoon, _ := countPicks(GroupGemini)
+	if onSoon < 840 || onSoon > 985 {
+		t.Fatalf("enabled soon picks = %d/1200, want ~913 (76%%)", onSoon)
+	}
+
+	// Another quota group without expiring hints remains unweighted and matches disabled picks verbatim.
+	claudeSoon, claudePicks := countPicks(GroupClaudeGPT)
+	if claudeSoon != offSoon || !slices.Equal(claudePicks, offPicks) {
+		t.Fatalf("unhinted group picks diverged from unweighted rendezvous: %d vs %d", claudeSoon, offSoon)
+	}
+
+	// Explicit account priority strictly overrides reset-proximity bias.
+	fresh.SetRouting(1, false, nil)
+	for i := range 20 {
+		got, err := p.Pick(fmt.Sprintf("u\x00%d", i), GroupGemini, nil, nil)
+		if err != nil || got != fresh {
+			t.Fatalf("priority pick(%d) = %v, %v; want fresh", i, got, err)
+		}
+		got.Release()
+	}
+	fresh.SetRouting(0, false, nil)
+
+	// Pass 2 (all slots filled with idle sessions) preserves oldest-idle eviction order.
+	p.SetTurnsPerAccount(1)
+	idle := map[string]IdleSessions{
+		soon.ID():  {Count: 1, Oldest: now.Add(-time.Minute)},
+		fresh.ID(): {Count: 1, Oldest: now.Add(-4 * time.Minute)},
+	}
+	got, err := p.Pick("u\x00idle", GroupGemini, nil, idle)
+	if err != nil || got != fresh {
+		t.Fatalf("full-idle pick = %v, %v; want fresh (oldest idle)", got, err)
+	}
+	got.Release()
 }

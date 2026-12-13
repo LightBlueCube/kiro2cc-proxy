@@ -111,6 +111,15 @@ type Settings struct {
 	// group (gemini, claude-gpt). Empty or absent picks the cheapest
 	// offered model in that group according to Prices.
 	WarmupModels map[string]string `json:"warmup_models"`
+	// ResetRouting biases same-priority account selection toward weekly quota
+	// pools with less time left until reset.
+	ResetRouting bool `json:"reset_routing"`
+	// ResetRoutingMaxWeight caps the maximum selection weight multiplier
+	// (2..20) as a weekly pool approaches its reset time.
+	ResetRoutingMaxWeight int `json:"reset_routing_max_weight"`
+	// ResetRoutingStopPercent stops boosting a quota pool once any active
+	// bucket in that group drops below this remaining percentage (0..50).
+	ResetRoutingStopPercent int `json:"reset_routing_stop_percent"`
 }
 
 // DefaultSettings are the settings before the admin changes any.
@@ -118,15 +127,22 @@ func DefaultSettings() Settings {
 	return Settings{TurnsPerAccount: 8, SnapshotTTL: "24h", SessionIdleClose: "5m", ParkTTL: "5m", LogLevel: "info", RetentionDays: 90, CaptureResponseMiB: 4,
 		RefuseHarnessPrompts: true, RiskControl: true, FlaggedPromptRetentionDays: 30,
 		RiskBanThreshold: 2, RiskBanDuration: "24h",
-		EgressRules:       slices.Clone(egress.DefaultRules),
-		Prices:            slices.Clone(usage.DefaultPrices),
-		HarnessSignatures: slices.Clone(sysprompt.DefaultSignatures),
-		WarmupModels:      map[string]string{}}
+		EgressRules:             slices.Clone(egress.DefaultRules),
+		Prices:                  slices.Clone(usage.DefaultPrices),
+		HarnessSignatures:       slices.Clone(sysprompt.DefaultSignatures),
+		WarmupModels:            map[string]string{},
+		ResetRoutingMaxWeight:   5,
+		ResetRoutingStopPercent: 10}
 }
 
 var logLevels = map[string]slog.Level{"debug": slog.LevelDebug, "info": slog.LevelInfo, "warn": slog.LevelWarn, "error": slog.LevelError}
 
-const maxParkTTL = 24 * time.Hour
+const (
+	maxParkTTL                 = 24 * time.Hour
+	minResetRoutingMaxWeight   = 2
+	maxResetRoutingMaxWeight   = 20
+	maxResetRoutingStopPercent = 50
+)
 
 func (s Settings) validate() error {
 	if s.TurnsPerAccount < 1 || s.TurnsPerAccount > 64 {
@@ -180,7 +196,22 @@ func (s Settings) validate() error {
 	if err := validateWarmupModels(s.WarmupModels); err != nil {
 		return err
 	}
+	if s.ResetRoutingMaxWeight < minResetRoutingMaxWeight || s.ResetRoutingMaxWeight > maxResetRoutingMaxWeight {
+		return fmt.Errorf("reset_routing_max_weight must be between %d and %d", minResetRoutingMaxWeight, maxResetRoutingMaxWeight)
+	}
+	if s.ResetRoutingStopPercent < 0 || s.ResetRoutingStopPercent > maxResetRoutingStopPercent {
+		return fmt.Errorf("reset_routing_stop_percent must be between 0 and %d", maxResetRoutingStopPercent)
+	}
 	return usage.ValidatePrices(s.Prices)
+}
+
+// PoolResetRouting projects the reset-proximity routing settings for the pool.
+func (s Settings) PoolResetRouting() pool.ResetRouting {
+	return pool.ResetRouting{
+		Enabled:     s.ResetRouting,
+		MaxWeight:   s.ResetRoutingMaxWeight,
+		StopPercent: s.ResetRoutingStopPercent,
+	}
 }
 
 // SnapshotTTLDuration is SnapshotTTL parsed; settings are validated on load
@@ -355,6 +386,7 @@ func New(ctx context.Context, cfg Config) (*Control, error) {
 		return nil, err
 	}
 	cfg.Egress.SetRules(rules)
+	cfg.Pool.SetResetRouting(cfg.Settings.PoolResetRouting())
 	c := &Control{cfg: cfg, log: cfg.Log, settings: cfg.Settings, logins: map[string]*pendingLogin{}, warmup: newWarmupTracker()}
 	accounts, err := cfg.Store.Accounts(ctx)
 	if err != nil {
@@ -376,6 +408,11 @@ func New(ctx context.Context, cfg Config) (*Control, error) {
 			account.SetPaused(a.Paused)
 		}
 		account.SetRouting(a.Priority, a.Dedicated, a.Models)
+		samples, err := cfg.Store.LatestQuotaSamples(ctx, a.ID)
+		if err != nil {
+			return nil, err
+		}
+		account.SetQuotaHints(usage.QuotaHintsFromSamples(samples))
 	}
 	if cfg.Gateway != nil {
 		if err := cfg.Gateway.MigrateAccountIDs(nameToID); err != nil {
@@ -458,6 +495,7 @@ func (c *Control) UpdateSettings(ctx context.Context, s Settings) error {
 	c.settings = s
 	c.mu.Unlock()
 	c.cfg.Pool.SetTurnsPerAccount(s.TurnsPerAccount)
+	c.cfg.Pool.SetResetRouting(s.PoolResetRouting())
 	c.cfg.Gateway.SetMaxWorkers(s.MaxWorkers)
 	c.cfg.Gateway.SetSnapshotTTL(s.SnapshotTTLDuration())
 	c.cfg.Gateway.SetIdleClose(s.SessionIdleCloseDuration())

@@ -175,10 +175,76 @@ func TestLoadSettingsInitializesMissingKeysInDB(t *testing.T) {
 	if _, err := st.Setting(ctx, settingsKey, &stored); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"turns_per_account", "max_workers", "snapshot_ttl", "session_idle_close", "park_ttl", "log_level", "retention_days", "prices", "refuse_harness_prompts", "harness_signatures", "fallback_proxy", "allow_direct", "egress_rules", "risk_control", "flagged_prompt_retention_days", "risk_ban_threshold", "risk_ban_duration", "warmup_full_pools", "warmup_models"} {
+	for _, key := range []string{"turns_per_account", "max_workers", "snapshot_ttl", "session_idle_close", "park_ttl", "log_level", "retention_days", "prices", "refuse_harness_prompts", "harness_signatures", "fallback_proxy", "allow_direct", "egress_rules", "risk_control", "flagged_prompt_retention_days", "risk_ban_threshold", "risk_ban_duration", "warmup_full_pools", "warmup_models", "reset_routing", "reset_routing_max_weight", "reset_routing_stop_percent"} {
 		if _, ok := stored[key]; !ok {
 			t.Errorf("persisted settings still missing key %q: %+v", key, stored)
 		}
+	}
+	if s.ResetRouting || s.ResetRoutingMaxWeight != 5 || s.ResetRoutingStopPercent != 10 {
+		t.Fatalf("reset routing defaults = (%v, %d, %d), want (false, 5, 10)", s.ResetRouting, s.ResetRoutingMaxWeight, s.ResetRoutingStopPercent)
+	}
+	for _, fn := range []func(*Settings){
+		func(s *Settings) { s.ResetRoutingMaxWeight = 1 },
+		func(s *Settings) { s.ResetRoutingMaxWeight = 21 },
+		func(s *Settings) { s.ResetRoutingStopPercent = -1 },
+		func(s *Settings) { s.ResetRoutingStopPercent = 51 },
+	} {
+		bad := DefaultSettings()
+		fn(&bad)
+		if err := bad.validate(); err == nil {
+			t.Fatalf("invalid reset routing settings passed: %+v", bad)
+		}
+	}
+	zeroStop := DefaultSettings()
+	zeroStop.ResetRouting = true
+	zeroStop.ResetRoutingStopPercent = 0
+	if err := zeroStop.validate(); err != nil {
+		t.Fatalf("zero reset_routing_stop_percent rejected: %v", err)
+	}
+}
+
+func TestStartupSeedsQuotaHintsAndAppliesResetRouting(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "agyrelay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	const acctID = "acct-seeded"
+	if err := st.AddAccount(ctx, store.Account{ID: acctID, Name: "seeded", Proxy: "http://127.0.0.1:7890", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	sampledAt := time.Now().Add(-30 * time.Minute).Truncate(time.Millisecond)
+	resetAt := time.Now().Add(18 * time.Hour).Truncate(time.Second)
+	if err := st.AddQuotaSamples(ctx, []store.QuotaSample{
+		{Account: acctID, At: sampledAt, Bucket: "gemini-weekly", Group: "Gemini", Window: "weekly", Remaining: 0.45, ResetAt: resetAt},
+		{Account: acctID, At: sampledAt, Bucket: "gemini-5h", Group: "Gemini", Window: "5h", Remaining: 0.80, ResetAt: sampledAt.Add(5 * time.Hour).Truncate(time.Second)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.SetSetting(ctx, settingsKey, map[string]any{
+		"reset_routing":              true,
+		"reset_routing_max_weight":   8,
+		"reset_routing_stop_percent": 12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, p := newTestControl(t, st, filepath.Join(dir, "accounts"))
+	acct := p.Account(acctID)
+	if acct == nil {
+		t.Fatal("seeded account missing from pool")
+	}
+	hint, ok := acct.QuotaHints()["gemini"]
+	if !ok || !hint.WeeklyResetAt.Equal(resetAt) || hint.WeeklyRemaining != 0.45 || len(hint.Buckets) != 2 {
+		t.Fatalf("seeded QuotaHint = %+v, ok=%v", hint, ok)
+	}
+	gotCfg := p.ResetRouting()
+	if !gotCfg.Enabled || gotCfg.MaxWeight != 8 || gotCfg.StopPercent != 12 {
+		t.Fatalf("pool ResetRouting = %+v, want {true 8 12}", gotCfg)
 	}
 }
 

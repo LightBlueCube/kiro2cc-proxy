@@ -56,6 +56,7 @@ func (c *Control) ImportSignIn(ctx context.Context, id, pasted string) (Imported
 	q, err := c.cfg.Monitor.TryRefresh(ctx, account)
 	switch {
 	case err != nil && account.Status().Verify:
+		account.SetQuotaHints(nil)
 		account.SignedIn()
 		if c.cfg.Monitor != nil {
 			c.cfg.Monitor.CancelAuthRecheck(id)

@@ -697,6 +697,7 @@ function resetButton(input, value) {
   button.addEventListener("click", () => {
     if (isBox) input.checked = value; else input.value = value;
     sync();
+    input.dispatchEvent(new Event(isBox ? "change" : "input", { bubbles: true }));
   });
   input.addEventListener("input", sync);
   input.addEventListener("change", sync);
@@ -818,6 +819,37 @@ views.settings = (container, openTopic) => {
     syncEgressRules();
     const capture = h("input", { type: "checkbox", checked: s.capture_upstream });
     const captureLimit = h("input", { type: "number", min: 1, max: 256, value: s.capture_response_mib });
+    const resetRouting = h("input", { type: "checkbox", checked: s.reset_routing });
+    const resetMaxWeight = h("input", { type: "number", min: 2, max: 20, step: 1, value: s.reset_routing_max_weight, style: "width:90px" });
+    const resetStopPercent = h("input", { type: "number", min: 0, max: 50, step: 1, value: s.reset_routing_stop_percent, style: "width:90px" });
+    const resetPreview = h("pre", { class: "blk-text" });
+    const updateResetPreview = () => {
+      const parsedMax = Math.trunc(Number(resetMaxWeight.value));
+      const max = Math.min(20, Math.max(2, Number.isFinite(parsedMax) && parsedMax >= 2 ? parsedMax : d.reset_routing_max_weight));
+      const rawStop = resetStopPercent.value.trim();
+      const parsedStop = rawStop === "" ? 0 : Math.trunc(Number(rawStop));
+      const stop = Math.min(50, Math.max(0, Number.isFinite(parsedStop) ? parsedStop : d.reset_routing_stop_percent));
+      const cNum = 168 / (max - 1);
+      const c = Number.isInteger(cNum) ? String(cNum) : cNum.toFixed(1);
+      const weightAt = hours => (168 + cNum) / (hours + cNum);
+      const w1dVal = weightAt(24);
+      const shareA = Math.round((w1dVal / (w1dVal + 1)) * 100);
+      const vars = {
+        max, c, stop,
+        w3d: weightAt(72).toFixed(2),
+        w1d: w1dVal.toFixed(2),
+        w6h: weightAt(6).toFixed(2),
+        w0h: max.toFixed(2),
+        shareA,
+        shareB: 100 - shareA,
+      };
+      resetPreview.textContent = stop > 0
+        ? t("settings.reset_routing.preview.stop", vars)
+        : t("settings.reset_routing.preview.nostop", vars);
+    };
+    resetMaxWeight.addEventListener("input", updateResetPreview);
+    resetStopPercent.addEventListener("input", updateResetPreview);
+    updateResetPreview();
     const warmupFullPools = h("input", { type: "checkbox", checked: s.warmup_full_pools });
     const warmupGroupMatches = (group, id) => {
       if (id.startsWith("claude-") || id.startsWith("gpt-oss-")) return group === "claude-gpt";
@@ -884,6 +916,9 @@ views.settings = (container, openTopic) => {
           capture_upstream: capture.checked, capture_response_mib: Number(captureLimit.value),
           risk_control: riskControl.checked, flagged_prompt_retention_days: Number(flaggedRetention.value),
           risk_ban_threshold: Number(riskBanThreshold.value), risk_ban_duration: riskBanDuration.value.trim(),
+          reset_routing: resetRouting.checked,
+          reset_routing_max_weight: Math.trunc(Number(resetMaxWeight.value)),
+          reset_routing_stop_percent: Math.trunc(Number(resetStopPercent.value)),
           warmup_full_pools: warmupFullPools.checked, warmup_models: readWarmupModels(),
         });
         toast(t("common.saved"));
@@ -908,7 +943,15 @@ views.settings = (container, openTopic) => {
         h("p", { class: "muted" }, t("settings.egress_rules.note")),
         egressRules,
         h("div", { class: "row", style: "margin-top:8px" }, egressRulesReset)),
-      topic(t("settings.warmup"),
+      topic(t("settings.quota_pools"),
+        h("h3", { style: "margin-top:0" }, t("settings.reset_routing")),
+        h("div", { class: "row" },
+          h("span", { class: "with-reset" }, h("label", { class: "check" }, resetRouting, t("settings.reset_routing.enable")), resetButton(resetRouting, d.reset_routing)),
+          h("label", {}, t("settings.reset_routing.max_weight"), withReset(resetMaxWeight, d.reset_routing_max_weight)),
+          h("label", {}, t("settings.reset_routing.stop_percent"), withReset(resetStopPercent, d.reset_routing_stop_percent))),
+        h("p", { class: "muted" }, t("settings.reset_routing.note")),
+        resetPreview,
+        h("h3", {}, t("settings.warmup")),
         h("div", { class: "field" }, h("span", { class: "with-reset" },
           h("label", { class: "check" }, warmupFullPools, t("settings.warmup.enable")), resetButton(warmupFullPools, d.warmup_full_pools))),
         h("p", { class: "muted" }, t("settings.warmup.note")),

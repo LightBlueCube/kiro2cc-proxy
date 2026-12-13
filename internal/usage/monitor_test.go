@@ -1274,3 +1274,25 @@ func TestRefreshFallsBackToProbeWhenBorrowedLSExits(t *testing.T) {
 		t.Fatalf("expected fresh process after fallback probe; old=%d live=%v", proc1.PID(), live)
 	}
 }
+
+func TestRefreshPopulatesAccountQuotaHints(t *testing.T) {
+	ctx := context.Background()
+	e, _ := newMonitorEnvWithEnv(t)
+	account := e.p.Account("a")
+
+	if len(account.QuotaHints()) != 0 {
+		t.Fatalf("initial QuotaHints = %+v, want empty", account.QuotaHints())
+	}
+	if _, err := e.monitor.Refresh(ctx, account); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	hints := account.QuotaHints()
+	gemini, ok := hints[pool.GroupGemini]
+	if !ok || gemini.WeeklyResetAt.IsZero() || gemini.SampledAt.IsZero() || len(gemini.Buckets) == 0 {
+		t.Fatalf("gemini QuotaHint after Refresh = %+v, ok=%v", gemini, ok)
+	}
+	claude, ok := hints[pool.GroupClaudeGPT]
+	if !ok || claude.WeeklyResetAt.IsZero() || len(claude.Buckets) == 0 {
+		t.Fatalf("claude-gpt QuotaHint after Refresh = %+v, ok=%v", claude, ok)
+	}
+}

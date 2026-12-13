@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -41,11 +42,35 @@ type AccountConfig struct {
 	CloudCodeEndpoint string
 }
 
+// ResetRouting configures same-priority routing bias toward weekly quota pools
+// that reset sooner.
+type ResetRouting struct {
+	Enabled     bool
+	MaxWeight   int
+	StopPercent int
+}
+
+// QuotaBucketHint records one sampled bucket's remaining fraction and reset time.
+type QuotaBucketHint struct {
+	Remaining float64
+	ResetAt   time.Time
+}
+
+// QuotaHint summarizes one quota group's latest sample on an account for
+// reset-aware routing.
+type QuotaHint struct {
+	SampledAt       time.Time
+	WeeklyResetAt   time.Time
+	WeeklyRemaining float64
+	Buckets         []QuotaBucketHint
+}
+
 type Config struct {
 	Bin      string
 	Accounts []AccountConfig
 	// TurnsPerAccount caps concurrent turns (running or parked) per account.
 	TurnsPerAccount int
+	ResetRouting    ResetRouting
 	Log             *slog.Logger
 }
 
@@ -56,6 +81,8 @@ type Pool struct {
 	cfg             Config
 	log             *slog.Logger
 	turnsPerAccount atomic.Int64
+	resetRouting    atomic.Pointer[ResetRouting]
+	now             func() time.Time
 
 	mu       sync.RWMutex
 	accounts []*Account
@@ -123,6 +150,9 @@ type Account struct {
 	// allowedModels limits the account to these public model ids; empty
 	// allows all models the account offers.
 	allowedModels []string
+	// quotaHints summarizes the latest quota sample per group for reset-aware
+	// routing.
+	quotaHints map[string]QuotaHint
 }
 
 // Cooldown is an active quota-group cooldown on an account.
@@ -161,8 +191,9 @@ type procSlot struct {
 var accountID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 
 func New(cfg Config) (*Pool, error) {
-	p := &Pool{cfg: cfg, log: cfg.Log}
+	p := &Pool{cfg: cfg, log: cfg.Log, now: time.Now}
 	p.turnsPerAccount.Store(int64(cfg.TurnsPerAccount))
+	p.SetResetRouting(cfg.ResetRouting)
 	for _, ac := range cfg.Accounts {
 		if _, err := p.Add(ac); err != nil {
 			return nil, err
@@ -213,6 +244,7 @@ func (p *Pool) Add(ac AccountConfig) (*Account, error) {
 		failedCalls:       map[string]int{},
 		truncated:         map[string]bool{},
 		procs:             map[string]*procSlot{},
+		quotaHints:        map[string]QuotaHint{},
 	}
 	if err := os.MkdirAll(a.workspace, 0o700); err != nil {
 		return nil, fmt.Errorf("account %s: %w", ac.Name, err)
@@ -265,6 +297,19 @@ func (p *Pool) SetTurnsPerAccount(n int) { p.turnsPerAccount.Store(int64(n)) }
 // TurnsPerAccount returns the per-account worker cap.
 func (p *Pool) TurnsPerAccount() int { return int(p.turnsPerAccount.Load()) }
 
+// SetResetRouting updates the reset-proximity routing configuration.
+func (p *Pool) SetResetRouting(cfg ResetRouting) {
+	p.resetRouting.Store(&cfg)
+}
+
+// ResetRouting returns the active reset-proximity routing configuration.
+func (p *Pool) ResetRouting() ResetRouting {
+	if cfg := p.resetRouting.Load(); cfg != nil {
+		return *cfg
+	}
+	return ResetRouting{}
+}
+
 func (p *Pool) Accounts() []*Account {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -293,39 +338,67 @@ type IdleSessions struct {
 	Oldest time.Time
 }
 
+const (
+	weeklyQuotaWindow    = 7 * 24 * time.Hour
+	fullPoolResetGrace   = 20 * time.Minute
+	percentScale         = 100.0
+	hashMantissaShift    = 12
+	hashMidpointOffset   = 0.5
+	hashUnitIntervalStep = 1.0 / (1 << 52)
+)
+
+type rankedAccount struct {
+	account  *Account
+	priority int
+	weight   float64
+	hash     uint64
+}
+
 // Pick reserves a turn slot on the best account for session and the model's
 // quota group, skipping excluded accounts (by ID). It first tries accounts with a
 // free worker slot (busy + idle < TurnsPerAccount), ranked by priority and
-// rendezvous hash of (session, account ID), and only falls back to accounts that
-// must evict an idle worker (oldest idle session first within the same
-// priority) when every eligible account is full. The caller must Release
-// the slot.
+// (weighted) rendezvous hash of (session, account ID), and only falls back to
+// accounts that must evict an idle worker (oldest idle session first within
+// the same priority) when every eligible account is full. The caller must
+// Release the slot.
 func (p *Pool) Pick(session, group string, exclude map[string]bool, idle map[string]IdleSessions) (*Account, error) {
-	ranked := p.Accounts()
-	slices.SortFunc(ranked, func(a, b *Account) int {
-		return compareAccounts(session, a, b, nil)
-	})
-	for _, a := range ranked {
+	accounts := p.Accounts()
+	now := p.now()
+	routing := p.ResetRouting()
+
+	ranked := make([]rankedAccount, 0, len(accounts))
+	for _, a := range accounts {
 		if exclude[a.id] {
 			continue
 		}
-		if err := a.tryAcquire(group, idle[a.id].Count); err == nil {
-			return a, nil
+		prio, weight := a.routingRank(group, routing, now)
+		ranked = append(ranked, rankedAccount{
+			account:  a,
+			priority: prio,
+			weight:   weight,
+			hash:     rendezvous(session, a.id),
+		})
+	}
+
+	slices.SortFunc(ranked, func(a, b rankedAccount) int {
+		return compareRanked(a, b, nil)
+	})
+	for _, r := range ranked {
+		if err := r.account.tryAcquire(group, idle[r.account.id].Count); err == nil {
+			return r.account, nil
 		}
 	}
-	slices.SortFunc(ranked, func(a, b *Account) int {
-		return compareAccounts(session, a, b, idle)
+
+	slices.SortFunc(ranked, func(a, b rankedAccount) int {
+		return compareRanked(a, b, idle)
 	})
 	var reasons []string
-	for _, a := range ranked {
-		if exclude[a.id] {
+	for _, r := range ranked {
+		if err := r.account.TryAcquire(group); err != nil {
+			reasons = append(reasons, fmt.Sprintf("%s: %v", r.account.Name(), err))
 			continue
 		}
-		if err := a.TryAcquire(group); err != nil {
-			reasons = append(reasons, fmt.Sprintf("%s: %v", a.Name(), err))
-			continue
-		}
-		return a, nil
+		return r.account, nil
 	}
 	if len(reasons) == 0 {
 		return nil, ErrNoAccount
@@ -333,16 +406,16 @@ func (p *Pool) Pick(session, group string, exclude map[string]bool, idle map[str
 	return nil, fmt.Errorf("%w (%s)", ErrNoAccount, strings.Join(reasons, "; "))
 }
 
-func compareAccounts(session string, a, b *Account, idle map[string]IdleSessions) int {
-	pa, pb := a.Priority(), b.Priority()
+func compareRanked(a, b rankedAccount, idle map[string]IdleSessions) int {
 	switch {
-	case pa > pb:
+	case a.priority > b.priority:
 		return -1
-	case pa < pb:
+	case a.priority < b.priority:
 		return 1
 	}
+
 	if idle != nil {
-		ia, ib := idle[a.id], idle[b.id]
+		ia, ib := idle[a.account.id], idle[b.account.id]
 		if (ia.Count > 0) != (ib.Count > 0) {
 			if ia.Count > 0 {
 				return -1
@@ -356,19 +429,87 @@ func compareAccounts(session string, a, b *Account, idle map[string]IdleSessions
 			return 1
 		}
 	}
-	ra, rb := rendezvous(session, a.id), rendezvous(session, b.id)
+
+	if a.weight != b.weight {
+		sa, sb := weightedScore(a.hash, a.weight), weightedScore(b.hash, b.weight)
+		switch {
+		case sa > sb:
+			return -1
+		case sa < sb:
+			return 1
+		}
+	}
+
 	switch {
-	case ra > rb:
+	case a.hash > b.hash:
 		return -1
-	case ra < rb:
+	case a.hash < b.hash:
 		return 1
 	}
-	return strings.Compare(a.id, b.id)
+	return strings.Compare(a.account.id, b.account.id)
 }
 
 func rendezvous(session, account string) uint64 {
 	sum := sha256.Sum256([]byte(session + "\x00" + account))
 	return binary.BigEndian.Uint64(sum[:8])
+}
+
+// weightedScore computes weight / (-ln(u)) for u in (0, 1), selecting account i
+// with probability w_i / sum(w_j). Mapping the top 52 hash bits to the bin
+// midpoint keeps u exact in float64 and strictly away from 0 and 1.
+func weightedScore(hash uint64, weight float64) float64 {
+	u := (float64(hash>>hashMantissaShift) + hashMidpointOffset) * hashUnitIntervalStep
+	return weight / (-math.Log(u))
+}
+
+func (a *Account) routingRank(group string, cfg ResetRouting, now time.Time) (int, float64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.priority, quotaResetWeight(a.quotaHints[group], cfg, now)
+}
+
+func quotaResetWeight(hint QuotaHint, cfg ResetRouting, now time.Time) float64 {
+	if !cfg.Enabled || cfg.MaxWeight <= 1 || hint.WeeklyResetAt.IsZero() {
+		return 1
+	}
+
+	remainingTime := hint.WeeklyResetAt.Sub(now)
+	hasAlreadyReset := remainingTime <= 0
+	if hasAlreadyReset || remainingTime >= weeklyQuotaWindow {
+		return 1
+	}
+
+	isUntouchedFullPool := hint.WeeklyRemaining >= 1.0 &&
+		!hint.SampledAt.IsZero() &&
+		hint.WeeklyResetAt.Sub(hint.SampledAt) >= weeklyQuotaWindow-fullPoolResetGrace
+	if isUntouchedFullPool {
+		return 1
+	}
+
+	if cfg.StopPercent > 0 {
+		stopFraction := float64(cfg.StopPercent) / percentScale
+		if minActiveRemaining(hint, now) < stopFraction {
+			return 1
+		}
+	}
+
+	totalHours := weeklyQuotaWindow.Hours()
+	smoothingHours := totalHours / float64(cfg.MaxWeight-1)
+	return (totalHours + smoothingHours) / (remainingTime.Hours() + smoothingHours)
+}
+
+func minActiveRemaining(hint QuotaHint, now time.Time) float64 {
+	minRem := hint.WeeklyRemaining
+	for _, b := range hint.Buckets {
+		bucketAlreadyReset := !b.ResetAt.IsZero() && !b.ResetAt.After(now)
+		if bucketAlreadyReset {
+			continue
+		}
+		if b.Remaining < minRem {
+			minRem = b.Remaining
+		}
+	}
+	return minRem
 }
 
 func (a *Account) ID() string { return a.id }
@@ -1115,6 +1256,31 @@ func (a *Account) AllowsModel(modelID string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return len(a.allowedModels) == 0 || slices.Contains(a.allowedModels, modelID)
+}
+
+// SetQuotaHints replaces the account's per-group quota summary used by
+// reset-aware routing.
+func (a *Account) SetQuotaHints(hints map[string]QuotaHint) {
+	cloned := make(map[string]QuotaHint, len(hints))
+	for group, h := range hints {
+		h.Buckets = slices.Clone(h.Buckets)
+		cloned[group] = h
+	}
+	a.mu.Lock()
+	a.quotaHints = cloned
+	a.mu.Unlock()
+}
+
+// QuotaHints returns a copy of the account's per-group quota summary.
+func (a *Account) QuotaHints() map[string]QuotaHint {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make(map[string]QuotaHint, len(a.quotaHints))
+	for group, h := range a.quotaHints {
+		h.Buckets = slices.Clone(h.Buckets)
+		out[group] = h
+	}
+	return out
 }
 
 // Restart kills the account's agy processes; turns running there fail

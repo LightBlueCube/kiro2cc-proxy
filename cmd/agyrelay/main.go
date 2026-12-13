@@ -124,6 +124,7 @@ func runServe(args []string) error {
 	accountPool, err := pool.New(pool.Config{
 		Bin:             agyBin,
 		TurnsPerAccount: settings.TurnsPerAccount,
+		ResetRouting:    settings.PoolResetRouting(),
 		Log:             log.With("component", "pool"),
 	})
 	if err != nil {

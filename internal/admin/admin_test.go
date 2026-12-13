@@ -2105,3 +2105,60 @@ func TestKeysAccountsOrderMatchesAccountsPage(t *testing.T) {
 	}
 	assertSameOrder([]string{"middle", "omega", "zeta"})
 }
+
+func TestResetRoutingSettingsAPI(t *testing.T) {
+	e := newEnv(t)
+	if err := SetPassword(context.Background(), e.st, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	c := e.client("203.0.113.1")
+	c.login(testPassword)
+
+	r := c.do("GET", "/admin/api/settings", nil, nil)
+	if r.status != http.StatusOK {
+		t.Fatalf("GET settings = %d %s", r.status, r.raw)
+	}
+	if r.body["reset_routing"] != false || r.body["reset_routing_max_weight"] != float64(5) || r.body["reset_routing_stop_percent"] != float64(10) {
+		t.Fatalf("initial reset routing settings = %v / %v / %v", r.body["reset_routing"], r.body["reset_routing_max_weight"], r.body["reset_routing_stop_percent"])
+	}
+
+	base := maps.Clone(r.body)
+	delete(base, "defaults")
+
+	for _, badPatch := range []map[string]any{
+		{"reset_routing_max_weight": 0},
+		{"reset_routing_max_weight": 1},
+		{"reset_routing_max_weight": 21},
+		{"reset_routing_stop_percent": -1},
+		{"reset_routing_stop_percent": 51},
+	} {
+		payload := maps.Clone(base)
+		maps.Copy(payload, badPatch)
+		if rr := c.do("PUT", "/admin/api/settings", payload, nil); rr.status != http.StatusBadRequest {
+			t.Fatalf("PUT %v = %d %s, want 400", badPatch, rr.status, rr.raw)
+		}
+	}
+
+	good := maps.Clone(base)
+	good["reset_routing"] = true
+	good["reset_routing_max_weight"] = 7
+	good["reset_routing_stop_percent"] = 0
+	if rr := c.do("PUT", "/admin/api/settings", good, nil); rr.status != http.StatusOK {
+		t.Fatalf("PUT valid reset routing = %d %s", rr.status, rr.raw)
+	}
+	if cfg := e.p.ResetRouting(); !cfg.Enabled || cfg.MaxWeight != 7 || cfg.StopPercent != 0 {
+		t.Fatalf("pool ResetRouting = %+v, want {true 7 0}", cfg)
+	}
+
+	// Older tabs omitting reset_routing_* keep the active values.
+	omit := maps.Clone(base)
+	delete(omit, "reset_routing")
+	delete(omit, "reset_routing_max_weight")
+	delete(omit, "reset_routing_stop_percent")
+	if rr := c.do("PUT", "/admin/api/settings", omit, nil); rr.status != http.StatusOK {
+		t.Fatalf("PUT omitted reset routing = %d %s", rr.status, rr.raw)
+	}
+	if cfg := e.p.ResetRouting(); !cfg.Enabled || cfg.MaxWeight != 7 || cfg.StopPercent != 0 {
+		t.Fatalf("omitted payload overwrote ResetRouting: %+v", cfg)
+	}
+}

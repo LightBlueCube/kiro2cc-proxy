@@ -24,7 +24,12 @@ func (h *Handler) getSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) putSettings(w http.ResponseWriter, r *http.Request) {
-	var s control.Settings
+	cur := h.control.Settings()
+	s := control.Settings{
+		ResetRouting:            cur.ResetRouting,
+		ResetRoutingMaxWeight:   cur.ResetRoutingMaxWeight,
+		ResetRoutingStopPercent: cur.ResetRoutingStopPercent,
+	}
 	if !decodeJSON(w, r, &s) {
 		return
 	}
