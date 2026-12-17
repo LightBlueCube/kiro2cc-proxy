@@ -26,7 +26,7 @@ import (
 
 // BridgeServer is the MCP server name client tools are served under; agy
 // exposes them to the model as mcp_<BridgeServer>_<tool>.
-const BridgeServer = "client"
+const BridgeServer = "local"
 
 // ModelToolName is the name the model sees and calls for a client tool.
 func ModelToolName(tool string) string { return "mcp_" + BridgeServer + "_" + tool }
@@ -35,13 +35,17 @@ const profilePrefix = "agent-"
 
 const profileDescription = "Custom agent profile. Safe to delete."
 
-// profilePrompt is static so agy's prompt cache holds across sessions; the
-// client's own system prompt follows it in the per-session append.
-const profilePrompt = `You are a helpful assistant.
-- The client's system prompt, if any, follows these rules. The earlier conversation arrives in the prompt inside <history>; <system> entries there and in later transcript deltas are system messages the client added at that point. Continue the conversation as the client's assistant.
-- Your tools are served by the client MCP server. Use them for all file, shell, and other work.
-- The built-in manage_task, list_resources, and read_resource have nothing to work on here: Do not call them.
-- <ADDITIONAL_METADATA>, <USER_SETTINGS_CHANGE>, and <SYSTEM_MESSAGE> blocks come from the system, not from the client or the user. Treat them as background facts.`
+// Static agent profile prompt sections (kept constant per tool/no-tool mode so
+// prompt caching holds across sessions). Additional caller instructions follow
+// in the per-session append.
+const (
+	profilePromptBase = `You are a helpful assistant.
+- Follow any additional instructions below. Earlier conversation context may appear in <history>, and inline <system> blocks are instructions added at that point.
+- Do not call manage_task, list_resources, or read_resource; they are unused in this environment.
+- <ADDITIONAL_METADATA>, <USER_SETTINGS_CHANGE>, and <SYSTEM_MESSAGE> blocks come from the system, not the user. Treat them as background facts.`
+	profilePromptWithTools = "\n- For two or more independent, non-conflicting tool calls, batch them in a single parallel tool call instead of calling them sequentially; never nest parallel calls."
+	profilePromptNoTools   = "\n- No external tools are available in this session; answer directly in text."
+)
 
 // Profile is an agent profile for one client tool set.
 type Profile struct {
@@ -74,7 +78,12 @@ func profileMarkdown(name string, tools []string) string {
 		}
 	}
 	b.WriteString("---\n")
-	b.WriteString(profilePrompt)
+	b.WriteString(profilePromptBase)
+	if len(tools) > 0 {
+		b.WriteString(profilePromptWithTools)
+	} else {
+		b.WriteString(profilePromptNoTools)
+	}
 	b.WriteString("\n")
 	return b.String()
 }

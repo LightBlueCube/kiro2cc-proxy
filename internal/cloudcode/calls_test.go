@@ -246,8 +246,8 @@ func TestDefaultAgentFallbackCallIsRefusedBeforeUpstream(t *testing.T) {
 		return w.Code
 	}
 
-	// Custom agent profile: only mcp_client_* and the 3 non-excluded built-ins.
-	okBody := `{"requestId":"agent/S1/1/x/1","model":"m","request":{"tools":[{"functionDeclarations":[{"name":"mcp_client_run_command"},{"name":"list_resources"},{"name":"read_resource"},{"name":"manage_task"}]}]}}`
+	// Custom agent profile: only mcp_local_* and the 3 non-excluded built-ins.
+	okBody := `{"requestId":"agent/S1/1/x/1","model":"m","request":{"tools":[{"functionDeclarations":[{"name":"mcp_local_run_command"},{"name":"list_resources"},{"name":"read_resource"},{"name":"manage_task"}]}]}}`
 	if code := post(okBody); code != http.StatusOK || sent != 1 {
 		t.Fatalf("custom profile call = %d after %d upstream calls, want 200 and 1", code, sent)
 	}

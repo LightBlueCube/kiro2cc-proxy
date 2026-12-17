@@ -1001,8 +1001,8 @@ func TestSystemMessagePlacement(t *testing.T) {
 		t.Fatal(first.err)
 	}
 	opened := h.requests("session/new")
-	if got := opened[0].Params.Meta.Antigravity.SystemPrompt.Append; !strings.HasSuffix(got, "\n"+clientPromptOpen+"\nbe brief\n\nbe kind\n"+clientPromptClose) {
-		t.Fatalf("append = %q, want the leading system messages in the client tag at its end", got)
+	if got := opened[0].Params.Meta.Antigravity.SystemPrompt.Append; got != instructionsOpen+"\nbe brief\n\nbe kind\n"+instructionsClose {
+		t.Fatalf("append = %q, want the leading system messages in the instructions tag", got)
 	}
 	if prompt := h.requests("session/prompt")[0].Params.Prompt[0].Text; prompt != "hello" {
 		t.Fatalf("fresh prompt = %q, want only the user input", prompt)
@@ -1026,7 +1026,7 @@ func TestSystemMessagePlacement(t *testing.T) {
 		t.Fatal(third.err)
 	}
 	opened = h.requests("session/new")
-	if len(opened) != 2 || !strings.HasSuffix(opened[1].Params.Meta.Antigravity.SystemPrompt.Append, "\n"+clientPromptOpen+"\nbe terse\n\nbe kind\n"+clientPromptClose) {
+	if len(opened) != 2 || opened[1].Params.Meta.Antigravity.SystemPrompt.Append != instructionsOpen+"\nbe terse\n\nbe kind\n"+instructionsClose {
 		t.Fatalf("session/new = %+v, want a second session with the new system prompt", opened)
 	}
 	replay := h.requests("session/prompt")[2].Params.Prompt[0].Text
@@ -1040,8 +1040,12 @@ func TestHistoryNamesToolsAsTheModelCallsThem(t *testing.T) {
 	result := conv.Message{Role: conv.RoleTool, ToolCallID: "c1", ToolName: "read", Text: "x"}
 	orphan := conv.Message{Role: conv.RoleTool, ToolCallID: "c0", Text: "y"}
 	got, _ := renderHistory([]conv.Message{call, result, orphan})
-	for _, want := range []string{"<assistant-tool-call name=\"mcp_client_read\" id=\"c1\">\n{\"path\":\"a.go\",\"toolSummary\":\"\"}\n",
-		`<tool-result name="mcp_client_read" id="c1">`, `<tool-result name="" id="c0">`} {
+	readName := agy.ModelToolName("read")
+	for _, want := range []string{
+		"<assistant-tool-call name=\"" + readName + "\" id=\"c1\">\n{\"path\":\"a.go\",\"toolSummary\":\"\"}\n",
+		`<tool-result name="` + readName + `" id="c1">`,
+		`<tool-result name="" id="c0">`,
+	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("history lacks %s:\n%s", want, got)
 		}
@@ -1085,11 +1089,11 @@ func TestFreshPromptCarriesHistoryImages(t *testing.T) {
 
 func TestParallelAcceptsPrefixedNames(t *testing.T) {
 	known := func(name string) bool { return name == "read" }
-	calls, err := parseParallel(json.RawMessage(`{"calls":[{"name":"mcp_client_read"},{"name":"read"}]}`), known)
+	calls, err := parseParallel(json.RawMessage(`{"calls":[{"name":"`+agy.ModelToolName("read")+`"},{"name":"read"}]}`), known)
 	if err != nil || calls[0].Name != "read" || calls[1].Name != "read" {
 		t.Fatalf("calls = %+v, %v", calls, err)
 	}
-	if _, err := parseParallel(json.RawMessage(`{"calls":[{"name":"mcp_client_parallel"}]}`), known); err == nil {
+	if _, err := parseParallel(json.RawMessage(`{"calls":[{"name":"`+agy.ModelToolName(parallelToolName)+`"}]}`), known); err == nil {
 		t.Fatal("nested parallel accepted")
 	}
 }
@@ -1247,7 +1251,7 @@ func TestToolResultSplitsSystemAndUserMessages(t *testing.T) {
 	if second.err != nil {
 		t.Fatalf("second = %+v", second)
 	}
-	if !strings.Contains(second.text, "tool said: contents\n\n<client-steering>") || !strings.Contains(second.text, "<system>\nbefore user\n</system>") {
+	if !strings.Contains(second.text, "tool said: contents\n\n"+steeringOpen) || !strings.Contains(second.text, "<system>\nbefore user\n</system>") {
 		t.Fatalf("second.text = %q, want pre-user system note on tool result", second.text)
 	}
 	if !strings.Contains(second.text, "user steered: <user>\nuser question\n</user>\n\n<system>\nafter user\n</system>") {

@@ -120,8 +120,8 @@ func MediaBlock(data, mimeType string) ContentBlock {
 // Proc is one running `agy acp --process-per-session` front process; each
 // session runs in its own worker process.
 //
-// Sessions must not share a process: agy serves every session's MCP
-// "client" tools from the first such server registered in the process
+// Sessions must not share a process: agy serves every session's bridge MCP
+// tools from the first such server registered in the process
 // (its tool list and its calls, verified on 1.5.3), so a second session
 // would call the first session's tools.
 type Proc struct {

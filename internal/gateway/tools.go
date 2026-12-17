@@ -20,7 +20,7 @@ const (
 
 var parallelToolSchema = json.RawMessage(fmt.Sprintf(`{"type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":%d,"items":{"type":"object","properties":{"name":{"type":"string","minLength":1},"arguments":{"type":"object","additionalProperties":true}},"required":["name"],"additionalProperties":false}}},"required":["calls"],"additionalProperties":false}`, maxParallelCalls))
 
-const parallelToolDescription = "Run 1-16 independent client tools in one batch. The client runs them and returns the results in input order. Do not use for dependent or conflicting work or nested parallel calls."
+const parallelToolDescription = "Run 1-16 independent tools in one batch and return their results in input order. Do not use for dependent or conflicting work or nested parallel calls."
 
 func isInternalTool(name string) bool { return name == parallelToolName }
 
@@ -50,24 +50,6 @@ func profileFor(tools []conv.ToolSpec) agy.Profile {
 		names = append(names, parallelToolName)
 	}
 	return agy.NewProfile(names)
-}
-
-// toolPolicy is appended to agy's system prompt for every session: it names
-// the client tools and how agy exposes them.
-func toolPolicy(tools []conv.ToolSpec) string {
-	if len(tools) == 0 {
-		return "The client offers no tools in this session: answer in text."
-	}
-	names := make([]string, len(tools))
-	for i, tool := range tools {
-		names[i] = agy.ModelToolName(tool.Name)
-	}
-	parallel := agy.ModelToolName(parallelToolName)
-	return strings.Join([]string{
-		fmt.Sprintf("The client's tools in this session, served by the %s MCP server:", agy.BridgeServer),
-		strings.Join(names, ", "),
-		fmt.Sprintf("For two or more independent, non-conflicting client tool calls, call %s once with {calls: [{name, arguments}, ...]} instead of issuing them sequentially. Never nest %s.", parallel, parallel),
-	}, "\n")
 }
 
 // normalizeSchema makes a client schema acceptable to agy's model

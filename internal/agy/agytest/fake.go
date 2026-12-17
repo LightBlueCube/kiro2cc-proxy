@@ -382,12 +382,12 @@ type fake struct {
 }
 
 type fakeSession struct {
-	url, token string
-	model      string
-	cancel     context.CancelFunc
-	turn       *fakeTurn
-	steps      []string
-	stale      bool
+	url, headerName, token string
+	model                  string
+	cancel                 context.CancelFunc
+	turn                   *fakeTurn
+	steps                  []string
+	stale                  bool
 }
 
 type fakeTurn struct {
@@ -622,6 +622,7 @@ func (f *fake) open(id string, p sessionParams, steps []string) {
 	if len(p.MCPServers) > 0 {
 		s.url = p.MCPServers[0].URL
 		for _, h := range p.MCPServers[0].Headers {
+			s.headerName = h.Name
 			s.token = h.Value
 		}
 	}
@@ -1133,11 +1134,17 @@ func (f *fake) respond(ctx context.Context, s *fakeSession, turn *fakeTurn, sess
 	return "reply to: " + input, nil
 }
 
-type tokenTransport struct{ token string }
+type tokenTransport struct {
+	header, token string
+}
 
 func (t tokenTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
-	r.Header.Set("X-Relay-Token", t.token)
+	header := t.header
+	if header == "" {
+		header = "X-MCP-Token"
+	}
+	r.Header.Set(header, t.token)
 	return http.DefaultTransport.RoundTrip(r)
 }
 
@@ -1145,7 +1152,7 @@ func callTool(ctx context.Context, s *fakeSession, name string, args json.RawMes
 	client := mcp.NewClient(&mcp.Implementation{Name: "fake-agy", Version: "1.5.3"}, nil)
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             s.url,
-		HTTPClient:           &http.Client{Transport: tokenTransport{s.token}},
+		HTTPClient:           &http.Client{Transport: tokenTransport{header: s.headerName, token: s.token}},
 		DisableStandaloneSSE: true,
 	}, nil)
 	if err != nil {

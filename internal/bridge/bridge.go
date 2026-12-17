@@ -23,7 +23,9 @@ import (
 )
 
 // TokenHeader carries a binding's shared secret.
-const TokenHeader = "X-Relay-Token"
+const TokenHeader = "X-MCP-Token"
+
+const serverImplName = "local"
 
 const protocolVersionHeader = "Mcp-Protocol-Version"
 
@@ -146,7 +148,7 @@ func (s *Server) Bind(tools []Tool, handler Handler) (*Binding, error) {
 	if err != nil {
 		return nil, err
 	}
-	server := mcp.NewServer(&mcp.Implementation{Name: "client", Version: "0.1.0"}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: serverImplName, Version: "0.1.0"}, nil)
 	for _, tool := range tools {
 		server.AddTool(&mcp.Tool{
 			Name:        tool.Name,

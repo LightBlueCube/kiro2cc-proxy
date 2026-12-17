@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 
 	"agyrelay/internal/agy"
@@ -97,15 +96,10 @@ func hashString(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// toolsKey identifies the tool set by name; descriptions and schemas may
-// drift without changing what the profile and policy say.
+// toolsKey identifies the tool set and profile contract; descriptions and
+// schemas may drift without invalidating an existing session.
 func toolsKey(tools []conv.ToolSpec) string {
-	names := make([]string, len(tools))
-	for i, tool := range tools {
-		names[i] = tool.Name
-	}
-	slices.Sort(names)
-	return hashString(strings.Join(names, "\x00"))
+	return hashString(profileFor(tools).Content)
 }
 
 // --- prompt rendering ---------------------------------------------------------
@@ -113,9 +107,11 @@ func toolsKey(tools []conv.ToolSpec) string {
 const (
 	continuationPrompt = "Continue the task from the latest tool results above."
 	mediaOnlyPrompt    = "See the attached media."
-	deltaPrompt        = "The transcript delta above lists, in order, the messages the client recorded after your last reply: tool results, user messages, replies from other models, and client system messages. Attached media are numbered in delta order. Continue the conversation from there, with the same tool rules as before."
+	deltaPrompt        = "The messages above were added after your last reply (tool results, user messages, earlier assistant replies, and system notes). Attached media are numbered in order. Continue the conversation from there."
 	deltaURI           = "transcript://delta"
 	historyPlaceholder = "[Media in original transcript]"
+	steeringOpen       = "<additional-context>"
+	steeringClose      = "</additional-context>"
 )
 
 // renderMessage writes one message as transcript text. Media attachments are
@@ -321,5 +317,5 @@ func toolResultText(result conv.Message, sysNotes []conv.Message) string {
 	if text == "" {
 		text = "(no output)"
 	}
-	return text + "\n\n<client-steering>\nThe client added these messages while this tool was running:\n" + strings.Join(notes, "\n\n") + "\n</client-steering>"
+	return text + "\n\n" + steeringOpen + "\nAdditional messages arrived while this tool was running:\n" + strings.Join(notes, "\n\n") + "\n" + steeringClose
 }

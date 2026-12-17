@@ -12,7 +12,7 @@ import (
 	"agyrelay/internal/conv"
 )
 
-var errTurnEnded = errors.New("the Antigravity turn ended before the client returned this tool result")
+var errTurnEnded = errors.New("turn ended before tool result arrived")
 
 // pendingCall is one client tool call shown to the client as a tool_call.
 type pendingCall struct {

@@ -22,7 +22,7 @@ const (
 
 // defaultAgentTools are built-in tools removed by the relay's custom agent
 // profile (excludeDefaultComponents: true). Client tools always arrive prefixed
-// with "mcp_client_", so seeing any of these on an agent generation call means
+// with "mcp_local_", so seeing any of these on an agent generation call means
 // agy silently fell back to its default agent.
 var defaultAgentTools = map[string]bool{
 	"read_file":      true,
