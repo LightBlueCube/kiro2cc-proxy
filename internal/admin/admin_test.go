@@ -672,6 +672,10 @@ func TestRenameKey(t *testing.T) {
 		}
 	}
 
+	if r := c.do("GET", "/admin/api/requests?key="+aliceHash, nil, nil); r.status != http.StatusOK || !strings.Contains(r.raw, `"account":"main","account_id":"a1"`) {
+		t.Fatalf("requests account_id = %d %s", r.status, r.raw)
+	}
+
 	// Saving again with the same name succeeds without self-conflict, and the old
 	// name "alice" is free for a new key.
 	if r := c.do("PATCH", "/admin/api/keys/"+aliceHash, map[string]any{"name": newName, "note": "again"}, nil); r.status != http.StatusOK {
@@ -1395,7 +1399,7 @@ func TestLogsAndUsageNeedSession(t *testing.T) {
 	if r.status != http.StatusOK || !strings.Contains(r.raw, `"group":"`+wantHour+`\u001fhash-alice","key_name":"alice","requests":1`) {
 		t.Fatalf("usage by hour_key = %d %s (want %s)", r.status, r.raw, wantHour)
 	}
-	if r := c.do("GET", "/admin/api/requests?key=hash-alice&limit=10", nil, nil); r.status != http.StatusOK || !strings.Contains(r.raw, `"key":"alice","key_hash":"hash-alice"`) || !strings.Contains(r.raw, `"cached":40`) || !strings.Contains(r.raw, `"anchor":"ok"`) {
+	if r := c.do("GET", "/admin/api/requests?key=hash-alice&limit=10", nil, nil); r.status != http.StatusOK || !strings.Contains(r.raw, `"key":"alice","key_hash":"hash-alice"`) || !strings.Contains(r.raw, `"account":"main","account_id":"main"`) || !strings.Contains(r.raw, `"cached":40`) || !strings.Contains(r.raw, `"anchor":"ok"`) {
 		t.Fatalf("requests = %d %s", r.status, r.raw)
 	}
 	if r := c.do("GET", "/admin/api/requests?key=alice&limit=10", nil, nil); r.raw != "[]\n" {

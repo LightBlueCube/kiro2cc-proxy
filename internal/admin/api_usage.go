@@ -20,9 +20,11 @@ type requestView struct {
 	// Key is the key's name.
 	Key     string `json:"key"`
 	KeyHash string `json:"key_hash"`
-	Account string `json:"account"`
-	Model   string `json:"model"`
-	Slug    string `json:"slug"`
+	// Account is the account's name; AccountID is its immutable UUID.
+	Account   string `json:"account"`
+	AccountID string `json:"account_id"`
+	Model     string `json:"model"`
+	Slug      string `json:"slug"`
 	// Effort is the tier sent to agy, "" for a model without tiers.
 	Effort string `json:"effort"`
 	API    string `json:"api"`
@@ -107,7 +109,7 @@ func (h *Handler) listRequests(w http.ResponseWriter, r *http.Request) {
 	out := []requestView{}
 	for _, row := range rows {
 		v := requestView{
-			ID: row.ID, At: row.At, Key: row.KeyName, KeyHash: row.KeyHash, Account: cmp.Or(row.AccountName, row.Account), Model: row.Model, Slug: row.Slug, Effort: row.Effort, API: row.API,
+			ID: row.ID, At: row.At, Key: row.KeyName, KeyHash: row.KeyHash, Account: cmp.Or(row.AccountName, row.Account), AccountID: row.Account, Model: row.Model, Slug: row.Slug, Effort: row.Effort, API: row.API,
 			Stream: row.Stream, Anchor: row.Anchor, Mode: row.Mode, ReplayReason: row.ReplayReason, Status: row.Status, Error: row.Error, Finish: row.Finish,
 			DurationMS: row.Duration.Milliseconds(), Input: row.Input, Cached: row.Cached, Output: row.Output,
 			Reasoning: row.Reasoning, CostUSD: row.CostUSD, QuotaGroup: row.QuotaGroup, QuotaUsed: row.QuotaUsed, QuotaSkip: string(row.QuotaSkip), Session: row.Session,

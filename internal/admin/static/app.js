@@ -2471,14 +2471,14 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
     for (const u of quota.uses) {
       let entry = byAccount.get(u.account);
       if (!entry) {
-        entry = { name: u.account_name || u.account, groups: {} };
+        entry = { id: u.account, name: u.account_name || u.account, groups: {} };
         byAccount.set(u.account, entry);
       }
       entry.groups[u.group] = (entry.groups[u.group] || 0) + u.used;
     }
-    const entries = [...byAccount.values()].sort((a, b) => a.name.localeCompare(b.name));
+    const entries = [...byAccount.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
     if (!entries.length) return "—";
-    return entries.map(e => h("div", { class: "mono", style: "font-size:13px" }, `${e.name}: ${quotaText(e.groups, 2)}`));
+    return entries.map(e => h("div", { class: "mono", style: "font-size:13px", title: e.id || undefined }, `${e.name}: ${quotaText(e.groups, 2)}`));
   }
 
   // keyQuota shows the key's average share over the accounts with each
@@ -2489,7 +2489,8 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
     if (!mine.length) return null;
     const average = {};
     for (const u of mine) average[u.group] = (average[u.group] || 0) + u.used / quota.accounts[u.group].length;
-    const byAccount = mine.map(u => `${u.account_name || u.account} · ${groupName(u.group)}: ${fmt.pct(u.used, 3)}`);
+    const accountLabel = u => (u.account_name && u.account_name !== u.account) ? `${u.account_name} (${u.account})` : (u.account_name || u.account);
+    const byAccount = mine.map(u => `${accountLabel(u)} · ${groupName(u.group)}: ${fmt.pct(u.used, 3)}`);
     return term(t("calls.quota_average", { quota: quotaText(average, 2) }), [t("calls.quota_average.hint"), ...byAccount].join("\n"));
   }
 
@@ -2822,7 +2823,7 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
     const page = await api("GET", "requests?" + query({ limit: "100", ...before }));
     rows = more ? rows.concat(page) : page;
     list.replaceChildren(h("div", {}, h("h2", {}, t("calls.requests")), table([
-      { title: t("common.time"), cell: r => stack(fmt.time(r.at),
+      { title: t("common.time"), cell: r => stack(h("span", { class: "nowrap" }, fmt.time(r.at)),
           r.ttft_ms === null ? fmt.ms(r.duration_ms) : t("calls.time.first_output", { total: fmt.ms(r.duration_ms), first: fmt.ms(r.ttft_ms) })) },
       { title: t("calls.who"), cell: r => stack(
           h("span", {},
@@ -2830,7 +2831,7 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
               ? h("span", { class: "muted", title: r.key_hash }, systemKeyLabel(r.key, r.key_hash))
               : h("span", { title: r.key_hash }, r.key || shortHash(r.key_hash)),
             r.session ? [" · ", h("span", { class: "mono muted", title: r.session }, shortHash(r.session))] : null),
-          [r.account || t("calls.no_account"), " · ", r.api || "—", r.stream ? term(" ⇢", t("calls.stream.hint")) : "", anchorBadge(r.anchor)]) },
+          [r.account ? term(r.account, r.account_id) : t("calls.no_account"), " · ", r.api || "—", r.stream ? term(" ⇢", t("calls.stream.hint")) : "", anchorBadge(r.anchor)]) },
       { title: t("calls.model_mode"), cell: r => stack(
           [h("span", { title: r.slug }, r.model), r.effort ? " · " + r.effort : ""],
           modeLine(r)) },

@@ -17,7 +17,7 @@ let plurals = null;
 
 const i18n = {
   // load picks the browser's first preferred language that has a catalog
-  // and fetches it. The full tag (e.g. en-GB) formats numbers and dates.
+  // and fetches it. The full tag (e.g. en-GB) formats numbers.
   async load() {
     const tag = navigator.languages.find(l => LANGUAGES.includes(l.split("-")[0].toLowerCase())) || LANGUAGES[0];
     const lang = tag.split("-")[0].toLowerCase();
@@ -92,7 +92,9 @@ function hoursAndMore(minutes) {
   return hrs < 48 ? t("duration.h_m", { h: hrs, m: minutes % 60 }) : t("duration.d_h", { d: Math.floor(hrs / 24), h: hrs % 24 });
 }
 
-const TIME_24H = { hourCycle: "h23" };
+const pad2 = n => String(n).padStart(2, "0");
+const isoDate = d => `${String(d.getFullYear()).padStart(4, "0")}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+const isoClock = d => `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 
 const fmt = {
   int: n => numberFormat({}).format(n ?? 0),
@@ -106,9 +108,13 @@ const fmt = {
     : numberFormat({ style: "currency", currency: "USD", ...(v < 0.01 && v > 0 ? { minimumFractionDigits: 4, maximumFractionDigits: 4 } : {}) }).format(v),
   pct: (v, digits = 1) => v === null || v === undefined ? "—"
     : numberFormat({ style: "percent", minimumFractionDigits: digits, maximumFractionDigits: digits }).format(v),
-  time: s => s ? new Date(s).toLocaleString(locale, TIME_24H) : "—",
-  date: s => s ? new Date(s).toLocaleDateString(locale) : "—",
-  clock: s => s ? new Date(s).toLocaleTimeString(locale, TIME_24H) : "—",
+  time: s => {
+    if (!s) return "—";
+    const d = new Date(s);
+    return `${isoDate(d)} ${isoClock(d)}`;
+  },
+  date: s => s ? isoDate(new Date(s)) : "—",
+  clock: s => s ? isoClock(new Date(s)) : "—",
   ms: ms => ms === null || ms === undefined ? "—"
     : ms >= 10000 ? t("duration.s", { n: fixed(ms / 1000, 0) })
     : ms >= 1000 ? t("duration.s", { n: fixed(ms / 1000, 1) })
