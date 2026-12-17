@@ -175,15 +175,17 @@ func TestLoadSettingsInitializesMissingKeysInDB(t *testing.T) {
 	if _, err := st.Setting(ctx, settingsKey, &stored); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"turns_per_account", "max_workers", "snapshot_ttl", "session_idle_close", "park_ttl", "log_level", "retention_days", "prices", "refuse_harness_prompts", "harness_signatures", "fallback_proxy", "allow_direct", "egress_rules", "risk_control", "flagged_prompt_retention_days", "risk_ban_threshold", "risk_ban_duration", "warmup_full_pools", "warmup_models", "reset_routing", "reset_routing_max_weight", "reset_routing_stop_percent"} {
+	for _, key := range []string{"turns_per_account", "max_workers", "snapshot_ttl", "session_idle_close", "park_ttl", "log_level", "retention_days", "prices", "refuse_harness_prompts", "harness_signatures", "fallback_proxy", "allow_direct", "egress_rules", "risk_control", "flagged_prompt_retention_days", "risk_ban_threshold", "risk_ban_duration", "warmup_full_pools", "warmup_models", "reset_routing", "reset_routing_start_hours", "reset_routing_max_weight", "reset_routing_stop_percent"} {
 		if _, ok := stored[key]; !ok {
 			t.Errorf("persisted settings still missing key %q: %+v", key, stored)
 		}
 	}
-	if s.ResetRouting || s.ResetRoutingMaxWeight != 5 || s.ResetRoutingStopPercent != 10 {
-		t.Fatalf("reset routing defaults = (%v, %d, %d), want (false, 5, 10)", s.ResetRouting, s.ResetRoutingMaxWeight, s.ResetRoutingStopPercent)
+	if s.ResetRouting || s.ResetRoutingStartHours != 72 || s.ResetRoutingMaxWeight != 5 || s.ResetRoutingStopPercent != 10 {
+		t.Fatalf("reset routing defaults = (%v, %d, %d, %d), want (false, 72, 5, 10)", s.ResetRouting, s.ResetRoutingStartHours, s.ResetRoutingMaxWeight, s.ResetRoutingStopPercent)
 	}
 	for _, fn := range []func(*Settings){
+		func(s *Settings) { s.ResetRoutingStartHours = 0 },
+		func(s *Settings) { s.ResetRoutingStartHours = 169 },
 		func(s *Settings) { s.ResetRoutingMaxWeight = 1 },
 		func(s *Settings) { s.ResetRoutingMaxWeight = 21 },
 		func(s *Settings) { s.ResetRoutingStopPercent = -1 },
@@ -195,11 +197,14 @@ func TestLoadSettingsInitializesMissingKeysInDB(t *testing.T) {
 			t.Fatalf("invalid reset routing settings passed: %+v", bad)
 		}
 	}
-	zeroStop := DefaultSettings()
-	zeroStop.ResetRouting = true
-	zeroStop.ResetRoutingStopPercent = 0
-	if err := zeroStop.validate(); err != nil {
-		t.Fatalf("zero reset_routing_stop_percent rejected: %v", err)
+	for _, startHours := range []int{1, 168} {
+		edge := DefaultSettings()
+		edge.ResetRouting = true
+		edge.ResetRoutingStartHours = startHours
+		edge.ResetRoutingStopPercent = 0
+		if err := edge.validate(); err != nil {
+			t.Fatalf("valid boundary reset routing (%dh, 0%%) rejected: %v", startHours, err)
+		}
 	}
 }
 
@@ -227,6 +232,7 @@ func TestStartupSeedsQuotaHintsAndAppliesResetRouting(t *testing.T) {
 
 	if err := st.SetSetting(ctx, settingsKey, map[string]any{
 		"reset_routing":              true,
+		"reset_routing_start_hours":  48,
 		"reset_routing_max_weight":   8,
 		"reset_routing_stop_percent": 12,
 	}); err != nil {
@@ -243,8 +249,8 @@ func TestStartupSeedsQuotaHintsAndAppliesResetRouting(t *testing.T) {
 		t.Fatalf("seeded QuotaHint = %+v, ok=%v", hint, ok)
 	}
 	gotCfg := p.ResetRouting()
-	if !gotCfg.Enabled || gotCfg.MaxWeight != 8 || gotCfg.StopPercent != 12 {
-		t.Fatalf("pool ResetRouting = %+v, want {true 8 12}", gotCfg)
+	if !gotCfg.Enabled || gotCfg.StartHours != 48 || gotCfg.MaxWeight != 8 || gotCfg.StopPercent != 12 {
+		t.Fatalf("pool ResetRouting = %+v, want {true 48 8 12}", gotCfg)
 	}
 }
 

@@ -707,6 +707,173 @@ function resetButton(input, value) {
 
 const withReset = (input, value) => h("span", { class: "with-reset" }, input, resetButton(input, value));
 
+const RESET_WEEK_HOURS = 168;
+const RESET_DAY_HOURS = 24;
+const RESET_CURVE_SAMPLES = 96;
+const RESET_SVG_WIDTH = 640;
+const RESET_SVG_HEIGHT = 172;
+const RESET_PAD_LEFT = 42;
+const RESET_PAD_RIGHT = 20;
+const RESET_PAD_TOP = 20;
+const RESET_PAD_BOTTOM = 26;
+const RESET_LABEL_EDGE_GUARD = 44;
+const RESET_TIP_GAP = 12;
+
+function formatResetHours(hours) {
+  if (hours <= 0) return "0h";
+  if (hours % RESET_DAY_HOURS === 0) return `${hours / RESET_DAY_HOURS}d (${hours}h)`;
+  if (hours > RESET_DAY_HOURS) {
+    const days = Math.floor(hours / RESET_DAY_HOURS);
+    const rem = hours % RESET_DAY_HOURS;
+    return `${days}d ${rem}h (${hours}h)`;
+  }
+  return `${hours}h`;
+}
+
+// resetRoutingPreview renders the live SVG weight curve (7d -> 0h) and formula
+// caption for the reset-proximity routing controls.
+function resetRoutingPreview() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svgEl = (tag, attrs = {}, text) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+
+  const plotW = RESET_SVG_WIDTH - RESET_PAD_LEFT - RESET_PAD_RIGHT;
+  const plotH = RESET_SVG_HEIGHT - RESET_PAD_TOP - RESET_PAD_BOTTOM;
+  const bottomY = RESET_PAD_TOP + plotH;
+  const xOf = hours => RESET_PAD_LEFT + ((RESET_WEEK_HOURS - hours) / RESET_WEEK_HOURS) * plotW;
+
+  const svg = svgEl("svg", { class: "reset-chart", viewBox: `0 0 ${RESET_SVG_WIDTH} ${RESET_SVG_HEIGHT}` });
+  const tip = h("div", { class: "chart-tip", hidden: true });
+  const box = h("div", { class: "reset-chart-box" }, svg, tip);
+  const caption = h("p", { class: "muted reset-caption" });
+
+  let hoverLine = null;
+  let hoverDot = null;
+  let current = { weightAt: () => 1, yOf: () => bottomY };
+
+  const hideTip = () => {
+    tip.hidden = true;
+    if (hoverLine) hoverLine.setAttribute("hidden", "");
+    if (hoverDot) hoverDot.setAttribute("hidden", "");
+  };
+
+  svg.addEventListener("pointerleave", hideTip);
+  svg.addEventListener("pointermove", e => {
+    const svgRect = svg.getBoundingClientRect();
+    if (svgRect.width <= 0 || !hoverLine || !hoverDot) return;
+    const svgX = ((e.clientX - svgRect.left) / svgRect.width) * RESET_SVG_WIDTH;
+    const clampedX = Math.min(RESET_PAD_LEFT + plotW, Math.max(RESET_PAD_LEFT, svgX));
+    const hours = Math.round(RESET_WEEK_HOURS * (1 - (clampedX - RESET_PAD_LEFT) / plotW));
+    const hx = xOf(hours);
+    const w = current.weightAt(hours);
+    const hy = current.yOf(w);
+    const shareA = Math.round((w / (w + 1)) * 100);
+
+    hoverLine.setAttribute("x1", hx.toFixed(1));
+    hoverLine.setAttribute("x2", hx.toFixed(1));
+    hoverLine.removeAttribute("hidden");
+    hoverDot.setAttribute("cx", hx.toFixed(1));
+    hoverDot.setAttribute("cy", hy.toFixed(1));
+    hoverDot.removeAttribute("hidden");
+
+    tip.replaceChildren(
+      h("div", { class: "chart-tip-time" }, t("settings.reset_routing.tip.time", { time: formatResetHours(hours) })),
+      h("div", { class: "chart-tip-row" },
+        h("span", {}, t("settings.reset_routing.tip.weight")),
+        h("span", { class: "chart-tip-val" }, `${w.toFixed(2)}x`)),
+      h("div", { class: "chart-tip-row" },
+        h("span", {}, t("settings.reset_routing.tip.share")),
+        h("span", { class: "chart-tip-val" }, `${shareA}% / ${100 - shareA}%`)),
+    );
+    tip.hidden = false;
+
+    const boxRect = box.getBoundingClientRect();
+    const px = (hx / RESET_SVG_WIDTH) * svgRect.width + (svgRect.left - boxRect.left);
+    const tipW = tip.offsetWidth || 180;
+    const maxRight = boxRect.width - 6;
+    const preferRight = px + RESET_TIP_GAP;
+    const left = preferRight + tipW <= maxRight ? preferRight : Math.max(6, px - RESET_TIP_GAP - tipW);
+    tip.style.left = `${Math.round(left)}px`;
+  });
+
+  function update({ enabled, start, max, stop }) {
+    box.classList.toggle("off", !enabled);
+    hideTip();
+
+    const smoothing = start / (max - 1);
+    const weightAt = hours => hours >= start ? 1 : (start + smoothing) / (hours + smoothing);
+    const yOf = weight => bottomY - ((weight - 1) / (max - 1)) * plotH;
+    current = { weightAt, yOf };
+
+    const nodes = [];
+    const mid = (1 + max) / 2;
+    const midLabel = Number.isInteger(mid) ? `${mid}x` : `${mid.toFixed(1)}x`;
+    for (const [val, label, cls] of [
+      [max, `${max}x`, "grid"],
+      [mid, midLabel, "grid"],
+      [1, "1x", "axis"],
+    ]) {
+      const y = yOf(val).toFixed(1);
+      nodes.push(svgEl("line", { x1: RESET_PAD_LEFT, y1: y, x2: RESET_PAD_LEFT + plotW, y2: y, class: cls }));
+      nodes.push(svgEl("text", { x: RESET_PAD_LEFT - 6, y: (Number(y) + 3.5).toFixed(1), "text-anchor": "end" }, label));
+    }
+
+    for (let day = 7; day >= 0; day--) {
+      const tx = xOf(day * RESET_DAY_HOURS).toFixed(1);
+      nodes.push(svgEl("line", { x1: tx, y1: bottomY, x2: tx, y2: bottomY + 4, class: "axis" }));
+      nodes.push(svgEl("text", { x: tx, y: bottomY + 16, "text-anchor": "middle" }, day === 0 ? "0h" : `${day}d`));
+    }
+
+    if (start < RESET_WEEK_HOURS) {
+      const sx = xOf(start);
+      let labelX = sx;
+      let anchor = "middle";
+      if (sx < RESET_PAD_LEFT + RESET_LABEL_EDGE_GUARD) {
+        labelX = sx + 4;
+        anchor = "start";
+      } else if (sx > RESET_PAD_LEFT + plotW - RESET_LABEL_EDGE_GUARD) {
+        labelX = sx - 4;
+        anchor = "end";
+      }
+      nodes.push(svgEl("line", { x1: sx.toFixed(1), y1: RESET_PAD_TOP, x2: sx.toFixed(1), y2: bottomY, class: "start-line" }));
+      nodes.push(svgEl("text", { x: labelX.toFixed(1), y: RESET_PAD_TOP - 6, "text-anchor": anchor, class: "start-label" }, formatResetHours(start)));
+    }
+
+    const pts = [];
+    if (start < RESET_WEEK_HOURS) pts.push([xOf(RESET_WEEK_HOURS), bottomY]);
+    for (let i = 0; i <= RESET_CURVE_SAMPLES; i++) {
+      const hours = start * (1 - i / RESET_CURVE_SAMPLES);
+      pts.push([xOf(hours), yOf(weightAt(hours))]);
+    }
+    const linePath = pts.map(([x, y], idx) => `${idx === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    const areaPath = `${linePath} L${xOf(0).toFixed(1)},${bottomY} L${pts[0][0].toFixed(1)},${bottomY} Z`;
+    nodes.push(svgEl("path", { d: areaPath, class: "curve-area" }));
+    nodes.push(svgEl("path", { d: linePath, class: "curve-line" }));
+
+    if (start < RESET_WEEK_HOURS) {
+      nodes.push(svgEl("circle", { cx: xOf(start).toFixed(1), cy: bottomY, r: 3, class: "curve-knee" }));
+    }
+    nodes.push(svgEl("circle", { cx: xOf(0).toFixed(1), cy: RESET_PAD_TOP, r: 3.2, class: "curve-peak" }));
+
+    hoverLine = svgEl("line", { x1: RESET_PAD_LEFT, y1: RESET_PAD_TOP, x2: RESET_PAD_LEFT, y2: bottomY, class: "hover-line", hidden: "" });
+    hoverDot = svgEl("circle", { cx: RESET_PAD_LEFT, cy: bottomY, r: 4, class: "hover-dot", hidden: "" });
+    nodes.push(hoverLine, hoverDot);
+    svg.replaceChildren(...nodes);
+
+    const c = Number.isInteger(smoothing) ? String(smoothing) : smoothing.toFixed(1);
+    const vars = { start, startLabel: formatResetHours(start), max, c, stop };
+    caption.textContent = stop > 0
+      ? t("settings.reset_routing.caption.stop", vars)
+      : t("settings.reset_routing.caption.nostop", vars);
+  }
+
+  return { box, caption, update };
+}
+
 // rowEditor edits a list of objects as table rows, one input per field,
 // with buttons to add a row and to put back the default rows.
 function rowEditor(fields, rows, defaults, blank, addLabel) {
@@ -820,33 +987,27 @@ views.settings = (container, openTopic) => {
     const capture = h("input", { type: "checkbox", checked: s.capture_upstream });
     const captureLimit = h("input", { type: "number", min: 1, max: 256, value: s.capture_response_mib });
     const resetRouting = h("input", { type: "checkbox", checked: s.reset_routing });
+    const resetStartHours = h("input", { type: "number", min: 1, max: 168, step: 1, value: s.reset_routing_start_hours, style: "width:90px" });
     const resetMaxWeight = h("input", { type: "number", min: 2, max: 20, step: 1, value: s.reset_routing_max_weight, style: "width:90px" });
     const resetStopPercent = h("input", { type: "number", min: 0, max: 50, step: 1, value: s.reset_routing_stop_percent, style: "width:90px" });
-    const resetPreview = h("pre", { class: "blk-text" });
-    const updateResetPreview = () => {
-      const parsedMax = Math.trunc(Number(resetMaxWeight.value));
-      const max = Math.min(20, Math.max(2, Number.isFinite(parsedMax) && parsedMax >= 2 ? parsedMax : d.reset_routing_max_weight));
-      const rawStop = resetStopPercent.value.trim();
-      const parsedStop = rawStop === "" ? 0 : Math.trunc(Number(rawStop));
-      const stop = Math.min(50, Math.max(0, Number.isFinite(parsedStop) ? parsedStop : d.reset_routing_stop_percent));
-      const cNum = 168 / (max - 1);
-      const c = Number.isInteger(cNum) ? String(cNum) : cNum.toFixed(1);
-      const weightAt = hours => (168 + cNum) / (hours + cNum);
-      const w1dVal = weightAt(24);
-      const shareA = Math.round((w1dVal / (w1dVal + 1)) * 100);
-      const vars = {
-        max, c, stop,
-        w3d: weightAt(72).toFixed(2),
-        w1d: w1dVal.toFixed(2),
-        w6h: weightAt(6).toFixed(2),
-        w0h: max.toFixed(2),
-        shareA,
-        shareB: 100 - shareA,
-      };
-      resetPreview.textContent = stop > 0
-        ? t("settings.reset_routing.preview.stop", vars)
-        : t("settings.reset_routing.preview.nostop", vars);
+    const resetPreview = resetRoutingPreview();
+    const clampSettingInt = (raw, min, max, fallback) => {
+      const trimmed = raw.trim();
+      if (trimmed === "") return fallback;
+      const n = Math.trunc(Number(trimmed));
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(max, Math.max(min, n));
     };
+    const updateResetPreview = () => {
+      resetPreview.update({
+        enabled: resetRouting.checked,
+        start: clampSettingInt(resetStartHours.value, 1, 168, d.reset_routing_start_hours),
+        max: clampSettingInt(resetMaxWeight.value, 2, 20, d.reset_routing_max_weight),
+        stop: clampSettingInt(resetStopPercent.value, 0, 50, d.reset_routing_stop_percent),
+      });
+    };
+    resetRouting.addEventListener("change", updateResetPreview);
+    resetStartHours.addEventListener("input", updateResetPreview);
     resetMaxWeight.addEventListener("input", updateResetPreview);
     resetStopPercent.addEventListener("input", updateResetPreview);
     updateResetPreview();
@@ -917,6 +1078,7 @@ views.settings = (container, openTopic) => {
           risk_control: riskControl.checked, flagged_prompt_retention_days: Number(flaggedRetention.value),
           risk_ban_threshold: Number(riskBanThreshold.value), risk_ban_duration: riskBanDuration.value.trim(),
           reset_routing: resetRouting.checked,
+          reset_routing_start_hours: Math.trunc(Number(resetStartHours.value)),
           reset_routing_max_weight: Math.trunc(Number(resetMaxWeight.value)),
           reset_routing_stop_percent: Math.trunc(Number(resetStopPercent.value)),
           warmup_full_pools: warmupFullPools.checked, warmup_models: readWarmupModels(),
@@ -947,10 +1109,12 @@ views.settings = (container, openTopic) => {
         h("h3", { style: "margin-top:0" }, t("settings.reset_routing")),
         h("div", { class: "row" },
           h("span", { class: "with-reset" }, h("label", { class: "check" }, resetRouting, t("settings.reset_routing.enable")), resetButton(resetRouting, d.reset_routing)),
+          h("label", {}, t("settings.reset_routing.start_hours"), withReset(resetStartHours, d.reset_routing_start_hours)),
           h("label", {}, t("settings.reset_routing.max_weight"), withReset(resetMaxWeight, d.reset_routing_max_weight)),
           h("label", {}, t("settings.reset_routing.stop_percent"), withReset(resetStopPercent, d.reset_routing_stop_percent))),
         h("p", { class: "muted" }, t("settings.reset_routing.note")),
-        resetPreview,
+        resetPreview.box,
+        resetPreview.caption,
         h("h3", {}, t("settings.warmup")),
         h("div", { class: "field" }, h("span", { class: "with-reset" },
           h("label", { class: "check" }, warmupFullPools, t("settings.warmup.enable")), resetButton(warmupFullPools, d.warmup_full_pools))),

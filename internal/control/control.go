@@ -114,6 +114,9 @@ type Settings struct {
 	// ResetRouting biases same-priority account selection toward weekly quota
 	// pools with less time left until reset.
 	ResetRouting bool `json:"reset_routing"`
+	// ResetRoutingStartHours sets how many hours before weekly reset the
+	// selection weight begins ramping above 1x (1..168).
+	ResetRoutingStartHours int `json:"reset_routing_start_hours"`
 	// ResetRoutingMaxWeight caps the maximum selection weight multiplier
 	// (2..20) as a weekly pool approaches its reset time.
 	ResetRoutingMaxWeight int `json:"reset_routing_max_weight"`
@@ -131,6 +134,7 @@ func DefaultSettings() Settings {
 		Prices:                  slices.Clone(usage.DefaultPrices),
 		HarnessSignatures:       slices.Clone(sysprompt.DefaultSignatures),
 		WarmupModels:            map[string]string{},
+		ResetRoutingStartHours:  72,
 		ResetRoutingMaxWeight:   5,
 		ResetRoutingStopPercent: 10}
 }
@@ -139,6 +143,8 @@ var logLevels = map[string]slog.Level{"debug": slog.LevelDebug, "info": slog.Lev
 
 const (
 	maxParkTTL                 = 24 * time.Hour
+	minResetRoutingStartHours  = 1
+	maxResetRoutingStartHours  = 7 * 24
 	minResetRoutingMaxWeight   = 2
 	maxResetRoutingMaxWeight   = 20
 	maxResetRoutingStopPercent = 50
@@ -196,6 +202,9 @@ func (s Settings) validate() error {
 	if err := validateWarmupModels(s.WarmupModels); err != nil {
 		return err
 	}
+	if s.ResetRoutingStartHours < minResetRoutingStartHours || s.ResetRoutingStartHours > maxResetRoutingStartHours {
+		return fmt.Errorf("reset_routing_start_hours must be between %d and %d", minResetRoutingStartHours, maxResetRoutingStartHours)
+	}
 	if s.ResetRoutingMaxWeight < minResetRoutingMaxWeight || s.ResetRoutingMaxWeight > maxResetRoutingMaxWeight {
 		return fmt.Errorf("reset_routing_max_weight must be between %d and %d", minResetRoutingMaxWeight, maxResetRoutingMaxWeight)
 	}
@@ -209,6 +218,7 @@ func (s Settings) validate() error {
 func (s Settings) PoolResetRouting() pool.ResetRouting {
 	return pool.ResetRouting{
 		Enabled:     s.ResetRouting,
+		StartHours:  s.ResetRoutingStartHours,
 		MaxWeight:   s.ResetRoutingMaxWeight,
 		StopPercent: s.ResetRoutingStopPercent,
 	}

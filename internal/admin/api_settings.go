@@ -27,6 +27,7 @@ func (h *Handler) putSettings(w http.ResponseWriter, r *http.Request) {
 	cur := h.control.Settings()
 	s := control.Settings{
 		ResetRouting:            cur.ResetRouting,
+		ResetRoutingStartHours:  cur.ResetRoutingStartHours,
 		ResetRoutingMaxWeight:   cur.ResetRoutingMaxWeight,
 		ResetRoutingStopPercent: cur.ResetRoutingStopPercent,
 	}

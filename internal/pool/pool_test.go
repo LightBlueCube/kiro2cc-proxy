@@ -469,7 +469,7 @@ func TestQuotaResetWeightFormulaAndEdgeCases(t *testing.T) {
 	}
 	assertClose("untouched_full_pool", quotaResetWeight(untouched, cfg, now), 1.0)
 
-	// Time curve: c = 168 / (5 - 1) = 42, weight = 210 / (hours_left + 42).
+	// Full-week curve (StartHours = 168): c = 168 / (5 - 1) = 42, weight = 210 / (hours_left + 42).
 	for _, tc := range []struct {
 		name      string
 		hoursLeft float64
@@ -482,7 +482,26 @@ func TestQuotaResetWeightFormulaAndEdgeCases(t *testing.T) {
 	} {
 		h := activeHint
 		h.WeeklyResetAt = now.Add(time.Duration(tc.hoursLeft * float64(time.Hour)))
-		assertClose(tc.name, quotaResetWeight(h, cfg, now), tc.want)
+		assertClose("168h_"+tc.name, quotaResetWeight(h, cfg, now), tc.want)
+	}
+
+	// Custom start window (StartHours = 72): flat 1.0 at >= 72h, then c = 72 / (5 - 1) = 18, weight = 90 / (hours_left + 18).
+	cfg72 := ResetRouting{Enabled: true, StartHours: 72, MaxWeight: 5, StopPercent: 10}
+	for _, tc := range []struct {
+		name      string
+		hoursLeft float64
+		want      float64
+	}{
+		{"7d_flat", 168, 1.0},
+		{"4d_flat", 96, 1.0},
+		{"3d_knee", 72, 1.0},
+		{"2d", 48, 90.0 / 66.0},
+		{"1d", 24, 90.0 / 42.0},
+		{"6h", 6, 90.0 / 24.0},
+	} {
+		h := activeHint
+		h.WeeklyResetAt = now.Add(time.Duration(tc.hoursLeft * float64(time.Hour)))
+		assertClose("72h_"+tc.name, quotaResetWeight(h, cfg72, now), tc.want)
 	}
 
 	// Low-quota threshold: < 10% in either weekly or active 5h bucket drops back to 1.0.
@@ -574,12 +593,20 @@ func TestPickResetRoutingBiasAndPriorityPrecedence(t *testing.T) {
 		t.Fatalf("disabled soon picks = %d/1200, want ~600", offSoon)
 	}
 
-	// Enabled (max 5x, stop 10%): expected share for soon is 3.1818 / 4.1818 = 76.09% (~913/1200).
-	p.SetResetRouting(ResetRouting{Enabled: true, MaxWeight: 5, StopPercent: 10})
+	// Enabled (start 72h, max 5x, stop 10%): soon at 24h has weight 90/42 = 2.1429 -> share 2.1429/3.1429 = 68.18% (~818/1200).
+	p.SetResetRouting(ResetRouting{Enabled: true, StartHours: 72, MaxWeight: 5, StopPercent: 10})
 	onSoon, _ := countPicks(GroupGemini)
-	if onSoon < 840 || onSoon > 985 {
-		t.Fatalf("enabled soon picks = %d/1200, want ~913 (76%%)", onSoon)
+	if onSoon < 745 || onSoon > 890 {
+		t.Fatalf("enabled (72h window) soon picks = %d/1200, want ~818 (68%%)", onSoon)
 	}
+
+	// When StartHours is shorter than soon's remaining 24h, both accounts stay at 1x and match disabled picks verbatim.
+	p.SetResetRouting(ResetRouting{Enabled: true, StartHours: 12, MaxWeight: 5, StopPercent: 10})
+	outsideWindowSoon, outsideWindowPicks := countPicks(GroupGemini)
+	if outsideWindowSoon != offSoon || !slices.Equal(outsideWindowPicks, offPicks) {
+		t.Fatalf("outside-start-window picks diverged from unweighted rendezvous: %d vs %d", outsideWindowSoon, offSoon)
+	}
+	p.SetResetRouting(ResetRouting{Enabled: true, StartHours: 72, MaxWeight: 5, StopPercent: 10})
 
 	// Another quota group without expiring hints remains unweighted and matches disabled picks verbatim.
 	claudeSoon, claudePicks := countPicks(GroupClaudeGPT)

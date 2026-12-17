@@ -46,6 +46,7 @@ type AccountConfig struct {
 // that reset sooner.
 type ResetRouting struct {
 	Enabled     bool
+	StartHours  int
 	MaxWeight   int
 	StopPercent int
 }
@@ -339,7 +340,8 @@ type IdleSessions struct {
 }
 
 const (
-	weeklyQuotaWindow    = 7 * 24 * time.Hour
+	weeklyQuotaHours     = 7 * 24
+	weeklyQuotaWindow    = weeklyQuotaHours * time.Hour
 	fullPoolResetGrace   = 20 * time.Minute
 	percentScale         = 100.0
 	hashMantissaShift    = 12
@@ -479,6 +481,15 @@ func quotaResetWeight(hint QuotaHint, cfg ResetRouting, now time.Time) float64 {
 		return 1
 	}
 
+	windowHours := float64(weeklyQuotaHours)
+	if cfg.StartHours > 0 && cfg.StartHours < weeklyQuotaHours {
+		windowHours = float64(cfg.StartHours)
+	}
+	remainingHours := remainingTime.Hours()
+	if remainingHours >= windowHours {
+		return 1
+	}
+
 	isUntouchedFullPool := hint.WeeklyRemaining >= 1.0 &&
 		!hint.SampledAt.IsZero() &&
 		hint.WeeklyResetAt.Sub(hint.SampledAt) >= weeklyQuotaWindow-fullPoolResetGrace
@@ -493,9 +504,8 @@ func quotaResetWeight(hint QuotaHint, cfg ResetRouting, now time.Time) float64 {
 		}
 	}
 
-	totalHours := weeklyQuotaWindow.Hours()
-	smoothingHours := totalHours / float64(cfg.MaxWeight-1)
-	return (totalHours + smoothingHours) / (remainingTime.Hours() + smoothingHours)
+	smoothingHours := windowHours / float64(cfg.MaxWeight-1)
+	return (windowHours + smoothingHours) / (remainingHours + smoothingHours)
 }
 
 func minActiveRemaining(hint QuotaHint, now time.Time) float64 {

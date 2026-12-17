@@ -163,3 +163,19 @@ svg.chart .chart-hover { fill: var(--fg); opacity: .07; pointer-events: none; }
 .chart-tip-total { margin-top: 4px; padding-top: 3px; border-top: 1px solid var(--line); font-weight: 600; }
 .legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; margin-top: 6px; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+
+.reset-chart-box { position: relative; max-width: 680px; margin: 8px 0 6px; padding: 8px 10px 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+.reset-chart-box.off svg.reset-chart { opacity: .55; }
+svg.reset-chart { width: 100%; height: auto; display: block; touch-action: none; cursor: crosshair; }
+svg.reset-chart text { fill: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; user-select: none; }
+svg.reset-chart text.start-label { fill: var(--accent); font-weight: 600; }
+svg.reset-chart .axis { stroke: var(--line); }
+svg.reset-chart .grid { stroke: var(--line); stroke-dasharray: 2 3; }
+svg.reset-chart .start-line { stroke: var(--accent); stroke-dasharray: 4 3; opacity: .65; }
+svg.reset-chart .curve-area { fill: var(--accent); fill-opacity: .1; }
+svg.reset-chart .curve-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+svg.reset-chart .curve-knee { fill: var(--card); stroke: var(--accent); stroke-width: 1.75; }
+svg.reset-chart .curve-peak { fill: var(--accent); }
+svg.reset-chart .hover-line { stroke: var(--muted); stroke-dasharray: 2 2; opacity: .7; pointer-events: none; }
+svg.reset-chart .hover-dot { fill: var(--accent); stroke: var(--card); stroke-width: 2; pointer-events: none; }
+.reset-caption { margin: 4px 0 10px; font-size: 12px; }

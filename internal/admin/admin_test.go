@@ -2118,14 +2118,16 @@ func TestResetRoutingSettingsAPI(t *testing.T) {
 	if r.status != http.StatusOK {
 		t.Fatalf("GET settings = %d %s", r.status, r.raw)
 	}
-	if r.body["reset_routing"] != false || r.body["reset_routing_max_weight"] != float64(5) || r.body["reset_routing_stop_percent"] != float64(10) {
-		t.Fatalf("initial reset routing settings = %v / %v / %v", r.body["reset_routing"], r.body["reset_routing_max_weight"], r.body["reset_routing_stop_percent"])
+	if r.body["reset_routing"] != false || r.body["reset_routing_start_hours"] != float64(72) || r.body["reset_routing_max_weight"] != float64(5) || r.body["reset_routing_stop_percent"] != float64(10) {
+		t.Fatalf("initial reset routing settings = %v / %v / %v / %v", r.body["reset_routing"], r.body["reset_routing_start_hours"], r.body["reset_routing_max_weight"], r.body["reset_routing_stop_percent"])
 	}
 
 	base := maps.Clone(r.body)
 	delete(base, "defaults")
 
 	for _, badPatch := range []map[string]any{
+		{"reset_routing_start_hours": 0},
+		{"reset_routing_start_hours": 169},
 		{"reset_routing_max_weight": 0},
 		{"reset_routing_max_weight": 1},
 		{"reset_routing_max_weight": 21},
@@ -2141,24 +2143,26 @@ func TestResetRoutingSettingsAPI(t *testing.T) {
 
 	good := maps.Clone(base)
 	good["reset_routing"] = true
+	good["reset_routing_start_hours"] = 48
 	good["reset_routing_max_weight"] = 7
 	good["reset_routing_stop_percent"] = 0
 	if rr := c.do("PUT", "/admin/api/settings", good, nil); rr.status != http.StatusOK {
 		t.Fatalf("PUT valid reset routing = %d %s", rr.status, rr.raw)
 	}
-	if cfg := e.p.ResetRouting(); !cfg.Enabled || cfg.MaxWeight != 7 || cfg.StopPercent != 0 {
-		t.Fatalf("pool ResetRouting = %+v, want {true 7 0}", cfg)
+	if cfg := e.p.ResetRouting(); !cfg.Enabled || cfg.StartHours != 48 || cfg.MaxWeight != 7 || cfg.StopPercent != 0 {
+		t.Fatalf("pool ResetRouting = %+v, want {true 48 7 0}", cfg)
 	}
 
 	// Older tabs omitting reset_routing_* keep the active values.
 	omit := maps.Clone(base)
 	delete(omit, "reset_routing")
+	delete(omit, "reset_routing_start_hours")
 	delete(omit, "reset_routing_max_weight")
 	delete(omit, "reset_routing_stop_percent")
 	if rr := c.do("PUT", "/admin/api/settings", omit, nil); rr.status != http.StatusOK {
 		t.Fatalf("PUT omitted reset routing = %d %s", rr.status, rr.raw)
 	}
-	if cfg := e.p.ResetRouting(); !cfg.Enabled || cfg.MaxWeight != 7 || cfg.StopPercent != 0 {
+	if cfg := e.p.ResetRouting(); !cfg.Enabled || cfg.StartHours != 48 || cfg.MaxWeight != 7 || cfg.StopPercent != 0 {
 		t.Fatalf("omitted payload overwrote ResetRouting: %+v", cfg)
 	}
 }
