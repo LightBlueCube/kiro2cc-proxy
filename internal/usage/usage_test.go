@@ -25,6 +25,9 @@ func TestPrices(t *testing.T) {
 	if p, ok := priceOf(DefaultPrices, "gemini-4-neon"); !ok || p.Input != 3 || p.Cached != 0.15 || p.CacheWrite != 0 || p.Output != 15 {
 		t.Fatalf("neon = %+v %v", p, ok)
 	}
+	if p, ok := priceOf(DefaultPrices, "gemini-helium"); !ok || p.Input != 1.5 || p.Cached != 0.075 || p.CacheWrite != 0 || p.Output != 7.5 {
+		t.Fatalf("helium = %+v %v", p, ok)
+	}
 	if _, ok := priceOf(DefaultPrices, "gpt-oss-120b-medium"); ok {
 		t.Fatal("a model without a price has one")
 	}
