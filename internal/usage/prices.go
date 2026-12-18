@@ -30,9 +30,11 @@ type Price struct {
 // prompts cost more upstream ($4 / $0.40 / $18). Claude Opus 4.6 has one
 // price, which covers agy's "-thinking" variant. Time-limited prices are
 // not used: Gemini 4 Carbon and Argon share the price Google lists from
-// 2026-12-01, Gemini 3.8 Flash the one from 2027-01-01, not the half prices
-// charged until then. Gemini 4 Neon and Hydrogen each have one price
-// (paid tier, standard). gemini-helium is set to match Gemini 4 Hydrogen.
+// 2026-12-01 ($4 / $0.20 / $20), scaled 3× to match observed upstream
+// billing ($12 / $0.60 / $60); Gemini 3.8 Flash uses the one from
+// 2027-01-01, not the half prices charged until then. Gemini 4 Neon and
+// Hydrogen each have one price (paid tier, standard). gemini-helium is
+// set to match Gemini 4 Hydrogen.
 //
 // agy reports no cache writes (cachedWriteTokens stays 0 on Claude while
 // later turns read the cache). Measured on Claude Sonnet over three turns,
@@ -42,8 +44,8 @@ type Price struct {
 // priced at Anthropic's 5-minute cache-write price (1.25 × input), which
 // overstates first turns.
 var DefaultPrices = []Price{
-	{Model: "gemini-4-argon", Input: 4, Cached: 0.2, Output: 20},
-	{Model: "gemini-4-carbon", Input: 4, Cached: 0.2, Output: 20},
+	{Model: "gemini-4-argon", Input: 12, Cached: 0.6, Output: 60},
+	{Model: "gemini-4-carbon", Input: 12, Cached: 0.6, Output: 60},
 	{Model: "gemini-4-neon", Input: 3, Cached: 0.15, Output: 15},
 	{Model: "gemini-4-hydrogen", Input: 1.5, Cached: 0.075, Output: 7.5},
 	{Model: "gemini-helium", Input: 1.5, Cached: 0.075, Output: 7.5},
