@@ -52,6 +52,9 @@ type requestView struct {
 	// Upstream counts the captured upstream calls still kept; admin
 	// routes only.
 	Upstream int `json:"upstream"`
+	// Serial holds the 0-token serial tool-call continuations of this
+	// request in chronological order, omitted when none ran.
+	Serial []requestView `json:"serial,omitempty"`
 }
 
 // queryFilter reads key (a key hash), model, account, and since/until
@@ -106,24 +109,34 @@ func (h *Handler) listRequests(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, forKey := currentUserKey(r)
-	out := []requestView{}
-	for _, row := range rows {
-		v := requestView{
-			ID: row.ID, At: row.At, Key: row.KeyName, KeyHash: row.KeyHash, Account: cmp.Or(row.AccountName, row.Account), AccountID: row.Account, Model: row.Model, Slug: row.Slug, Effort: row.Effort, API: row.API,
-			Stream: row.Stream, Anchor: row.Anchor, Mode: row.Mode, ReplayReason: row.ReplayReason, Status: row.Status, Error: row.Error, Finish: row.Finish,
-			DurationMS: row.Duration.Milliseconds(), Input: row.Input, Cached: row.Cached, Output: row.Output,
-			Reasoning: row.Reasoning, CostUSD: row.CostUSD, QuotaGroup: row.QuotaGroup, QuotaUsed: row.QuotaUsed, QuotaSkip: string(row.QuotaSkip), Session: row.Session,
-		}
-		if row.TTFT != nil {
-			ms := row.TTFT.Milliseconds()
-			v.TTFTMS = &ms
-		}
-		if !forKey {
-			v.Upstream = row.Upstream
-		}
-		out = append(out, v)
+	out := make([]requestView, len(rows))
+	for i, row := range rows {
+		out[i] = toRequestView(row, forKey)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func toRequestView(row store.Request, forKey bool) requestView {
+	v := requestView{
+		ID: row.ID, At: row.At, Key: row.KeyName, KeyHash: row.KeyHash, Account: cmp.Or(row.AccountName, row.Account), AccountID: row.Account, Model: row.Model, Slug: row.Slug, Effort: row.Effort, API: row.API,
+		Stream: row.Stream, Anchor: row.Anchor, Mode: row.Mode, ReplayReason: row.ReplayReason, Status: row.Status, Error: row.Error, Finish: row.Finish,
+		DurationMS: row.Duration.Milliseconds(), Input: row.Input, Cached: row.Cached, Output: row.Output,
+		Reasoning: row.Reasoning, CostUSD: row.CostUSD, QuotaGroup: row.QuotaGroup, QuotaUsed: row.QuotaUsed, QuotaSkip: string(row.QuotaSkip), Session: row.Session,
+	}
+	if row.TTFT != nil {
+		ms := row.TTFT.Milliseconds()
+		v.TTFTMS = &ms
+	}
+	if !forKey {
+		v.Upstream = row.Upstream
+	}
+	if len(row.Serial) > 0 {
+		v.Serial = make([]requestView, len(row.Serial))
+		for i, sub := range row.Serial {
+			v.Serial[i] = toRequestView(sub, forKey)
+		}
+	}
+	return v
 }
 
 // summarize serves totals grouped by ?by=key|model|account|day|day_key|hour|hour_key;

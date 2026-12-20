@@ -196,6 +196,10 @@ type activeTurn struct {
 	closing bool
 	// callToken is the Record.CallToken of the request the turn serves now.
 	callToken string
+	// serialOrigin is the CallToken of the latest tool-call response in
+	// this turn that recorded a model call; 0-token serial continuations
+	// attach to it.
+	serialOrigin string
 }
 
 func newActiveTurn(sess *session) *activeTurn {
@@ -379,7 +383,7 @@ func (g *Gateway) completeWithRetry(ctx context.Context, caller conv.Caller, req
 	deadline := g.now().Add(autoRetryBudget)
 	for retry := 0; ; retry++ {
 		if retry > 0 {
-			rec.Account, rec.AccountName, rec.Slug, rec.Effort, rec.Mode, rec.ReplayReason, rec.SessionID = "", "", "", "", "", "", ""
+			rec.Account, rec.AccountName, rec.Slug, rec.Effort, rec.Mode, rec.ReplayReason, rec.SessionID, rec.ParentToken = "", "", "", "", "", "", "", ""
 		}
 		err := g.serve(ctx, caller, req, w, rec)
 		if err == nil || !caller.AutoRetry || w.emitted || ctx.Err() != nil {
@@ -489,7 +493,7 @@ func (g *Gateway) serve(ctx context.Context, caller conv.Caller, req conv.Reques
 		rec.SessionID = at.sess.id
 		at.callToken = rec.CallToken
 		g.mu.Unlock()
-		failure = g.consume(ctx, at, r, w)
+		failure = g.consume(ctx, at, r, w, rec)
 	}
 	if failure != nil {
 		if rec.Account == "" && failure.account != "" {
@@ -711,7 +715,7 @@ func (w *response) fail(err *conv.Error) {
 
 // consume streams the turn into one response until the turn ends or calls
 // client tools.
-func (g *Gateway) consume(ctx context.Context, at *activeTurn, r *run, w *response) *attemptFailure {
+func (g *Gateway) consume(ctx context.Context, at *activeTurn, r *run, w *response, rec *Record) *attemptFailure {
 	// What agy sends after a failed model call, before the response sent
 	// anything, waits until a later call succeeds or the turn ends: if the
 	// turn failed, another account may still serve the request.
@@ -761,14 +765,31 @@ func (g *Gateway) consume(ctx context.Context, at *activeTurn, r *run, w *respon
 			group := ev.Payload.(*callGroup)
 			reply := conv.Message{Role: conv.RoleAssistant, Text: text.String(), ToolCalls: group.toolCalls()}
 			usage, inputSteps := g.partUsage(at)
+			hasTokens := usage != nil && (usage.PromptTokens > 0 || usage.CompletionTokens > 0)
+			zeroTokens := usage != nil && !hasTokens
+			isSerialStep := r.mode == ModeContinue && zeroTokens && at.serialOrigin != ""
+			if hasTokens {
+				at.serialOrigin = rec.CallToken
+			} else if usage == nil {
+				at.serialOrigin = ""
+			}
 			g.park(at, group)
 			if inputSteps > 0 {
 				g.record(at, r, nil, inputSteps)
 			}
 			mark := g.record(at, r, &reply, 0)
 			// The model call that made the tool calls succeeded.
-			if !release() || !w.send(conv.Event{ToolCalls: reply.ToolCalls}) || !w.sendUsage(usage) || !w.send(conv.Event{Anchor: mark}) || !w.send(conv.Event{Finish: conv.FinishToolCalls}) {
+			delivered := release() &&
+				w.send(conv.Event{ToolCalls: reply.ToolCalls}) &&
+				w.sendUsage(usage) &&
+				w.send(conv.Event{Anchor: mark}) &&
+				w.send(conv.Event{Finish: conv.FinishToolCalls})
+			if !delivered {
 				g.log.Info("client left after tool calls; turn stays parked", "session", at.sess.id)
+				return nil
+			}
+			if isSerialStep {
+				rec.ParentToken = at.serialOrigin
 			}
 			return nil
 		}

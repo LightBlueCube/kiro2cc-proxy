@@ -103,6 +103,9 @@ type Record struct {
 	// it (Gateway.CallTokenOf), so captured upstream calls find their
 	// request.
 	CallToken string
+	// ParentToken names the origin tool-call request when this request is
+	// a 0-token serial tool-call continuation that made no model call.
+	ParentToken string
 }
 
 // Recorder receives one Record per request.

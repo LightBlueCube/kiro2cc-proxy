@@ -81,6 +81,11 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-sp
 tr.revoked td { color: var(--muted); }
 tr.revoked td:not(:first-child):not(.actions-cell),
 tr.revoked .key-info { text-decoration: line-through; }
+button.serial-toggle { white-space: nowrap; }
+tr.serial-expand > td { padding: 0; background: var(--bg); }
+table.serial-table tr:last-child td { border-bottom: 0; }
+td.serial-step { width: 3.2em; white-space: nowrap; font-variant-numeric: tabular-nums; padding-right: 10px; }
+td.serial-spacer { width: 28%; padding: 0; }
 .table-wrap { overflow-x: auto; }
 /* A key's total and per-group lines. Spend and quota lines share their
    height, so a line's numbers read across; minimum label and amount widths

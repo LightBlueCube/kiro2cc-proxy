@@ -804,10 +804,10 @@ func TestSerialToolCallsReportNoUsageForLaterTools(t *testing.T) {
 	ctx := context.Background()
 	tools := []conv.ToolSpec{readTool}
 	model := "gemini-3.8-flash"
-	messages := []conv.Message{user("@serial read read")}
+	messages := []conv.Message{user("@serial read read read")}
 
 	var calls []result
-	for range 2 {
+	for range 3 {
 		call := h.complete(ctx, "alice", conv.Request{Model: model, Messages: messages, Tools: tools})
 		if call.finish != conv.FinishToolCalls {
 			t.Fatalf("response %d finish = %q, want tool_calls", len(calls), call.finish)
@@ -819,7 +819,7 @@ func TestSerialToolCallsReportNoUsageForLaterTools(t *testing.T) {
 	}
 	done := h.complete(ctx, "alice", conv.Request{Model: model, Messages: messages, Tools: tools})
 
-	want := []conv.Usage{oneCall, {}}
+	want := []conv.Usage{oneCall, {}, {}}
 	for i, call := range calls {
 		if call.usage == nil || *call.usage != want[i] {
 			t.Errorf("tool-call response %d usage %+v, want %+v", i, call.usage, want[i])
@@ -829,11 +829,21 @@ func TestSerialToolCallsReportNoUsageForLaterTools(t *testing.T) {
 		t.Errorf("final response usage %+v, want %+v (the turn's total less the one call reported)", done.usage, oneCall)
 	}
 
-	records := h.records.all(t, 3)
-	wantRecorded := []conv.Usage{oneCall, {}, oneCall}
+	records := h.records.all(t, 4)
+	wantRecorded := []conv.Usage{oneCall, {}, {}, oneCall}
 	for i, r := range records {
 		if r.Usage == nil || *r.Usage != wantRecorded[i] {
 			t.Errorf("record %d usage %+v, want %+v", i, r.Usage, wantRecorded[i])
+		}
+	}
+	origin := records[0].CallToken
+	if origin == "" {
+		t.Fatal("origin record has empty CallToken")
+	}
+	wantParents := []string{"", origin, origin, ""}
+	for i, r := range records {
+		if r.ParentToken != wantParents[i] {
+			t.Errorf("record %d ParentToken = %q, want %q", i, r.ParentToken, wantParents[i])
 		}
 	}
 }

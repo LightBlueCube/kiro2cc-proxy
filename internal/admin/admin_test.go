@@ -2170,3 +2170,83 @@ func TestResetRoutingSettingsAPI(t *testing.T) {
 		t.Fatalf("omitted payload overwrote ResetRouting: %+v", cfg)
 	}
 }
+
+func TestRequestsAPIFoldsSerialToolCalls(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if err := SetPassword(ctx, e.st, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	adminClient := e.client("203.0.113.1")
+	adminClient.login(testPassword)
+
+	r := adminClient.do("POST", "/admin/api/keys", map[string]any{"name": "alice"}, nil)
+	aliceToken, _ := r.body["key"].(string)
+	aliceSum := sha256.Sum256([]byte(aliceToken))
+	aliceHash := hex.EncodeToString(aliceSum[:])
+
+	now := time.Now().Truncate(time.Millisecond)
+	cost := 0.25
+	for _, req := range []store.Request{
+		{At: now, KeyHash: aliceHash, KeyName: "alice", Account: "main", QuotaGroup: "gemini", Model: "gemini-3.8-flash", Mode: "fresh", Status: store.StatusOK, Finish: "tool_calls", Input: 200, Output: 40, CostUSD: &cost, CallToken: "tok-origin", Session: "sess-a"},
+		{At: now.Add(time.Second), KeyHash: aliceHash, KeyName: "alice", Account: "main", QuotaGroup: "gemini", Model: "gemini-3.8-flash", Mode: "continue", Anchor: "ok", Status: store.StatusOK, Finish: "tool_calls", CallToken: "tok-s1", ParentToken: "tok-origin", Session: "sess-a"},
+		{At: now.Add(2 * time.Second), KeyHash: aliceHash, KeyName: "alice", Account: "main", QuotaGroup: "gemini", Model: "gemini-3.8-flash", Mode: "continue", Anchor: "stale", Status: store.StatusOK, Finish: "tool_calls", CallToken: "tok-s2", ParentToken: "tok-origin", Session: "sess-a"},
+		{At: now.Add(3 * time.Second), KeyHash: aliceHash, KeyName: "alice", Account: "main", QuotaGroup: "gemini", Model: "gemini-3.8-flash", Mode: "continue", Anchor: "ok", Status: store.StatusOK, Finish: "stop", Input: 300, Output: 60, CostUSD: &cost, CallToken: "tok-end", Session: "sess-a"},
+	} {
+		if err := e.st.AddRequest(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.st.AddUpstreamCall(ctx, store.UpstreamCall{
+		At: now, CallToken: "tok-origin", Account: "main", Session: "sess-a", Seq: 1, Model: "gemini-3.8-flash", Status: 200,
+		Request: []byte(`{}`), Response: []byte(`{}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	checkList := func(label, raw string, wantUpstream int) {
+		t.Helper()
+		var got []requestView
+		if err := json.Unmarshal([]byte(raw), &got); err != nil {
+			t.Fatalf("%s decode: %v (%s)", label, err, raw)
+		}
+		if len(got) != 2 {
+			t.Fatalf("%s len = %d, want 2 top-level rows (%+v)", label, len(got), got)
+		}
+		if got[0].Finish != "stop" || len(got[0].Serial) != 0 {
+			t.Fatalf("%s row 0 = %+v", label, got[0])
+		}
+		origin := got[1]
+		if origin.Finish != "tool_calls" || origin.Upstream != wantUpstream || len(origin.Serial) != 2 {
+			t.Fatalf("%s row 1 = %+v, want 2 serial children and upstream=%d", label, origin, wantUpstream)
+		}
+		if origin.Serial[0].Anchor != "ok" || origin.Serial[1].Anchor != "stale" || !origin.Serial[0].At.Before(origin.Serial[1].At) {
+			t.Fatalf("%s serial children = %+v; want chronological [ok, stale]", label, origin.Serial)
+		}
+	}
+
+	adminReqs := adminClient.do("GET", "/admin/api/requests?key="+aliceHash, nil, nil)
+	if adminReqs.status != http.StatusOK {
+		t.Fatalf("admin requests = %d %s", adminReqs.status, adminReqs.raw)
+	}
+	checkList("admin", adminReqs.raw, 1)
+
+	adminSum := adminClient.do("GET", "/admin/api/usage?by=key&key="+aliceHash, nil, nil)
+	if adminSum.status != http.StatusOK || !strings.Contains(adminSum.raw, `"requests":2`) {
+		t.Fatalf("admin usage = %d %s, want requests:2", adminSum.status, adminSum.raw)
+	}
+
+	user := e.client("203.0.113.10")
+	auth := map[string]string{"Authorization": "Bearer " + aliceToken}
+	userReqs := user.do("GET", "/user/api/requests", nil, auth)
+	if userReqs.status != http.StatusOK {
+		t.Fatalf("user requests = %d %s", userReqs.status, userReqs.raw)
+	}
+	checkList("user", userReqs.raw, 0)
+
+	userKey := user.do("GET", "/user/api/key", nil, auth)
+	var kv userKeyView
+	if userKey.status != http.StatusOK || json.Unmarshal([]byte(userKey.raw), &kv) != nil || kv.Key.Totals.Requests != 2 {
+		t.Fatalf("user key totals = %d %s, want requests=2", userKey.status, userKey.raw)
+	}
+}

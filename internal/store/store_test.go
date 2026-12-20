@@ -1147,3 +1147,177 @@ func TestKeyRiskHitsAndBan(t *testing.T) {
 		t.Fatalf("after revoke+restore = %+v", keys[0])
 	}
 }
+
+func TestSerialToolCallsFoldAndCountOnce(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	cost1, cost2 := 0.12, 0.08
+
+	// Normal order: R1 (origin) -> interleaved bob request -> R2, R3 (0-token serial) -> R4 (final stop).
+	for _, r := range []Request{
+		{At: t0, KeyHash: "h-alice", KeyName: "alice", Account: "a1", Model: "m1", Mode: "fresh", Status: StatusOK, Finish: "tool_calls", Input: 100, Output: 20, CostUSD: &cost1, QuotaGroup: "gemini", CallToken: "tok-origin", Session: "s1"},
+		{At: t0.Add(time.Second), KeyHash: "h-bob", KeyName: "bob", Account: "a1", Model: "m1", Mode: "fresh", Status: StatusOK, Finish: "stop", Input: 50, Output: 10, QuotaGroup: "gemini", CallToken: "tok-bob", Session: "s2"},
+		{At: t0.Add(2 * time.Second), KeyHash: "h-alice", KeyName: "alice", Account: "a1", Model: "m1", Mode: "continue", Anchor: "ok", Status: StatusOK, Finish: "tool_calls", QuotaGroup: "gemini", CallToken: "tok-s1", ParentToken: "tok-origin", Session: "s1"},
+		{At: t0.Add(3 * time.Second), KeyHash: "h-alice", KeyName: "alice", Account: "a1", Model: "m1", Mode: "continue", Anchor: "stale", Status: StatusOK, Finish: "tool_calls", QuotaGroup: "gemini", CallToken: "tok-s2", ParentToken: "tok-origin", Session: "s1"},
+		{At: t0.Add(4 * time.Second), KeyHash: "h-alice", KeyName: "alice", Account: "a1", Model: "m1", Mode: "continue", Anchor: "ok", Status: StatusOK, Finish: "stop", Input: 140, Output: 30, CostUSD: &cost2, QuotaGroup: "gemini", CallToken: "tok-done", Session: "s1"},
+	} {
+		if err := st.AddRequest(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Out-of-order commit race: child inserted slightly before parent.
+	if err := st.AddRequest(ctx, Request{
+		At: t0.Add(6 * time.Second), KeyHash: "h-alice", KeyName: "alice", Account: "a1", Model: "m1",
+		Mode: "continue", Status: StatusOK, Finish: "tool_calls", QuotaGroup: "gemini",
+		CallToken: "tok-race-child", ParentToken: "tok-race-parent", Session: "s3",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddRequest(ctx, Request{
+		At: t0.Add(5 * time.Second), KeyHash: "h-alice", KeyName: "alice", Account: "a1", Model: "m1",
+		Mode: "fresh", Status: StatusOK, Finish: "tool_calls", Input: 80, Output: 15, QuotaGroup: "gemini",
+		CallToken: "tok-race-parent", Session: "s3",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Top-level pagination returns only the 3 alice origin/final calls, newest first.
+	page1, err := st.Requests(ctx, RequestFilter{KeyHash: "h-alice"}, 0, 2)
+	if err != nil || len(page1) != 2 {
+		t.Fatalf("page1 = %+v, %v; want 2 top-level rows", page1, err)
+	}
+	if page1[0].CallToken != "tok-race-parent" || len(page1[0].Serial) != 1 || page1[0].Serial[0].CallToken != "tok-race-child" {
+		t.Fatalf("race parent row = %+v", page1[0])
+	}
+	if page1[1].CallToken != "tok-done" || len(page1[1].Serial) != 0 {
+		t.Fatalf("done row = %+v", page1[1])
+	}
+
+	page2, err := st.Requests(ctx, RequestFilter{KeyHash: "h-alice"}, page1[len(page1)-1].ID, 2)
+	if err != nil || len(page2) != 1 {
+		t.Fatalf("page2 = %+v, %v; want 1 top-level row", page2, err)
+	}
+	origin := page2[0]
+	if origin.CallToken != "tok-origin" || len(origin.Serial) != 2 {
+		t.Fatalf("origin row = %+v; want 2 serial children", origin)
+	}
+	if origin.Serial[0].CallToken != "tok-s1" || origin.Serial[0].Anchor != "ok" ||
+		origin.Serial[1].CallToken != "tok-s2" || origin.Serial[1].Anchor != "stale" {
+		t.Fatalf("serial children order = %+v; want chronological [tok-s1, tok-s2]", origin.Serial)
+	}
+
+	// Summarize and KeyTotals count each serial batch once (3 top-level calls for alice, not 6).
+	sums, err := st.Summarize(ctx, RequestFilter{KeyHash: "h-alice"}, ByKey, 0)
+	if err != nil || len(sums) != 1 || sums[0].Requests != 3 || sums[0].Input != 320 || sums[0].Output != 65 {
+		t.Fatalf("Summarize(alice) = %+v, %v; want 3 requests, 320 in, 65 out", sums, err)
+	}
+	totals, err := st.KeyTotals(ctx, "h-alice")
+	wantTotals := []KeyTotal{{KeyHash: "h-alice", Model: "m1", Requests: 3, Input: 320, Output: 65}}
+	if err != nil || !reflect.DeepEqual(totals, wantTotals) {
+		t.Fatalf("KeyTotals(alice) = %+v, %v; want %+v", totals, err, wantTotals)
+	}
+
+	// Pruning past t0+1.5s deletes R1 (t0) and cleans up its children R2 (t0+2s) and R3 (t0+3s).
+	if err := st.Prune(ctx, t0.Add(1500*time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	var rawLeft int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM requests WHERE key_hash = 'h-alice'`).Scan(&rawLeft); err != nil || rawLeft != 3 {
+		t.Fatalf("raw alice rows after prune = %d, %v; want 3 (tok-done + tok-race-parent + tok-race-child)", rawLeft, err)
+	}
+}
+
+func TestBackfillSerialParentsOnUpgrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	rawDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.Exec(`
+		PRAGMA user_version = 1;
+		CREATE TABLE requests (
+			id            INTEGER PRIMARY KEY,
+			at            INTEGER NOT NULL DEFAULT 0,
+			key_hash      TEXT NOT NULL DEFAULT '',
+			key_name      TEXT NOT NULL DEFAULT '',
+			account       TEXT NOT NULL DEFAULT '',
+			account_name  TEXT NOT NULL DEFAULT '',
+			model         TEXT NOT NULL DEFAULT '',
+			slug          TEXT NOT NULL DEFAULT '',
+			effort        TEXT NOT NULL DEFAULT '',
+			api           TEXT NOT NULL DEFAULT '',
+			stream        INTEGER NOT NULL DEFAULT 0,
+			anchor        TEXT NOT NULL DEFAULT '',
+			mode          TEXT NOT NULL DEFAULT '',
+			replay_reason TEXT NOT NULL DEFAULT '',
+			status        TEXT NOT NULL DEFAULT '',
+			error         TEXT NOT NULL DEFAULT '',
+			finish        TEXT NOT NULL DEFAULT '',
+			duration_ms   INTEGER NOT NULL DEFAULT 0,
+			ttft_ms       INTEGER,
+			input         INTEGER NOT NULL DEFAULT 0,
+			cached        INTEGER NOT NULL DEFAULT 0,
+			output        INTEGER NOT NULL DEFAULT 0,
+			reasoning     INTEGER NOT NULL DEFAULT 0,
+			cost_usd      REAL,
+			quota_group   TEXT NOT NULL DEFAULT '',
+			quota_used    REAL,
+			quota_skip    TEXT NOT NULL DEFAULT '',
+			call_token    TEXT NOT NULL DEFAULT '',
+			session       TEXT NOT NULL DEFAULT ''
+		);
+		INSERT INTO requests (id, at, key_hash, account, model, mode, status, finish, input, output, session) VALUES
+			(1, 1000, 'h1', 'a1', 'm1', 'fresh',    'ok',        'tool_calls', 100, 20, 'sess-1'),
+			(2, 1100, 'h2', 'a1', 'm1', 'fresh',    'ok',        'stop',        50, 10, 'sess-2'),
+			(3, 1200, 'h1', 'a1', 'm1', 'continue', 'ok',        'tool_calls',   0,  0, 'sess-1'),
+			(4, 1300, 'h1', 'a1', 'm1', 'continue', 'ok',        'tool_calls',   0,  0, 'sess-1'),
+			(5, 1400, 'h1', 'a1', 'm1', 'continue', 'cancelled', 'tool_calls',   0,  0, 'sess-1'),
+			(6, 1500, 'h1', 'a1', 'm1', 'continue', 'ok',        'tool_calls',   0,  0, 'sess-1'),
+			(7, 1600, 'h1', 'a1', 'm1', 'rewind',   'ok',        'tool_calls', 110, 25, 'sess-1'),
+			(8, 1700, 'h1', 'a1', 'm1', 'continue', 'ok',        'tool_calls',   0,  0, 'sess-1'),
+			(9, 1800, 'h1', 'a1', 'm1', 'continue', 'ok',        'stop',       150, 30, 'sess-1');
+	`)
+	rawDB.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// For h1: row 1 folds [3, 4]; row 5 (cancelled) breaks the batch so row 6 stays top-level;
+	// row 7 starts a new batch folding [8]; row 9 finishes with stop.
+	rows, err := st.Requests(ctx, RequestFilter{KeyHash: "h1"}, 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var topIDs []int64
+	childrenByParent := map[int64][]int64{}
+	for _, r := range rows {
+		topIDs = append(topIDs, r.ID)
+		for _, c := range r.Serial {
+			childrenByParent[r.ID] = append(childrenByParent[r.ID], c.ID)
+		}
+	}
+	wantTop := []int64{9, 7, 6, 5, 1}
+	if !reflect.DeepEqual(topIDs, wantTop) {
+		t.Fatalf("topIDs = %v, want %v", topIDs, wantTop)
+	}
+	if !reflect.DeepEqual(childrenByParent[1], []int64{3, 4}) || !reflect.DeepEqual(childrenByParent[7], []int64{8}) {
+		t.Fatalf("childrenByParent = %v; want 1:[3 4], 7:[8]", childrenByParent)
+	}
+	sums, err := st.Summarize(ctx, RequestFilter{KeyHash: "h1"}, ByKey, 0)
+	if err != nil || len(sums) != 1 || sums[0].Requests != 5 {
+		t.Fatalf("Summarize(h1) after upgrade = %+v, %v; want 5 top-level requests", sums, err)
+	}
+}

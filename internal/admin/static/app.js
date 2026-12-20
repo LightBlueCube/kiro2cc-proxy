@@ -101,15 +101,19 @@ const keyText = (name, hash) => isSystemKey(hash)
 
 // table renders rows; a column's hint explains its title on hover. A num
 // column aligns right; a fit column is as narrow as its content, leaving
-// spare width to the others.
-function table(columns, rows, rowClass) {
+// spare width to the others. afterRow, when set, appends an extra row (such
+// as a colspan expansion) after a row's tr.
+function table(columns, rows, rowClass, afterRow) {
   const cellClass = c => [c.num && "num", c.fit && "fit", c.actions && "actions-cell", c.cls].filter(Boolean).join(" ");
   return h("div", { class: "table-wrap" }, h("table", {},
     h("thead", {}, h("tr", {}, columns.map(c => h("th", { class: cellClass(c) }, term(c.title, c.hint))))),
     h("tbody", {}, rows.length === 0
       ? h("tr", {}, h("td", { colspan: columns.length, class: "muted" }, t("common.nothing_yet")))
-      : rows.map(row => h("tr", { class: rowClass ? rowClass(row) : "" },
-          columns.map(c => h("td", { class: cellClass(c) }, c.cell(row))))))));
+      : rows.map(row => [
+          h("tr", { class: rowClass ? rowClass(row) : "" },
+            columns.map(c => h("td", { class: cellClass(c) }, c.cell(row)))),
+          afterRow ? afterRow(row, columns.length) : null,
+        ]))));
 }
 
 // ---- shell -----------------------------------------------------------
@@ -2817,35 +2821,87 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
     return [term(r.mode, lookup("mode", r.mode)), r.replay_reason ? [" · ", term(r.replay_reason, lookup("replay", r.replay_reason))] : ""];
   }
 
+  function statusBadge(r) {
+    if (r.status === "ok") return term(r.finish || "ok", lookup("status", r.finish || "ok"));
+    return h("span", { class: r.status === "cancelled" ? "cancelled" : "bad", title: joined(lookup("status", r.status), r.error) }, r.status);
+  }
+
+  const timeCell = r => stack(
+    h("span", { class: "nowrap" }, fmt.time(r.at)),
+    r.ttft_ms === null ? fmt.ms(r.duration_ms) : t("calls.time.first_output", { total: fmt.ms(r.duration_ms), first: fmt.ms(r.ttft_ms) }));
+
+  const whoCell = r => stack(
+    h("span", {},
+      isSystemKey(r.key_hash)
+        ? h("span", { class: "muted", title: r.key_hash }, systemKeyLabel(r.key, r.key_hash))
+        : h("span", { title: r.key_hash }, r.key || shortHash(r.key_hash)),
+      r.session ? [" · ", h("span", { class: "mono muted", title: r.session }, shortHash(r.session))] : null),
+    [r.account ? term(r.account, r.account_id) : t("calls.no_account"), " · ", r.api || "—", r.stream ? term(" ⇢", t("calls.stream.hint")) : "", anchorBadge(r.anchor)]);
+
+  const modelCell = r => stack(
+    [h("span", { title: r.slug }, r.model), r.effort ? " · " + r.effort : ""],
+    modeLine(r));
+
   let rows = [];
-  async function loadRows(more) {
-    const before = more && rows.length ? { before: String(rows[rows.length - 1].id) } : {};
-    const page = await api("GET", "requests?" + query({ limit: "100", ...before }));
-    rows = more ? rows.concat(page) : page;
+  let hasMoreRows = false;
+  const expandedSerial = new Set();
+
+  function serialExpansion(r, colCount) {
+    const children = r.serial;
+    if (!children || !children.length || !expandedSerial.has(r.id)) return null;
+    return h("tr", { class: "serial-expand" },
+      h("td", { colspan: colCount },
+        h("table", { class: "serial-table" },
+          h("tbody", {}, children.map((c, idx) =>
+            h("tr", { class: "serial-child" },
+              h("td", { class: "serial-step mono muted" }, `#${idx + 1}`),
+              h("td", {}, timeCell(c)),
+              h("td", {}, whoCell(c)),
+              h("td", {}, modelCell(c)),
+              h("td", {}, statusBadge(c)),
+              h("td", { class: "serial-spacer" })))))));
+  }
+
+  function renderRows() {
+    const anyUpstream = rows.some(r => r.upstream > 0);
     list.replaceChildren(h("div", {}, h("h2", {}, t("calls.requests")), table([
-      { title: t("common.time"), cell: r => stack(h("span", { class: "nowrap" }, fmt.time(r.at)),
-          r.ttft_ms === null ? fmt.ms(r.duration_ms) : t("calls.time.first_output", { total: fmt.ms(r.duration_ms), first: fmt.ms(r.ttft_ms) })) },
-      { title: t("calls.who"), cell: r => stack(
-          h("span", {},
-            isSystemKey(r.key_hash)
-              ? h("span", { class: "muted", title: r.key_hash }, systemKeyLabel(r.key, r.key_hash))
-              : h("span", { title: r.key_hash }, r.key || shortHash(r.key_hash)),
-            r.session ? [" · ", h("span", { class: "mono muted", title: r.session }, shortHash(r.session))] : null),
-          [r.account ? term(r.account, r.account_id) : t("calls.no_account"), " · ", r.api || "—", r.stream ? term(" ⇢", t("calls.stream.hint")) : "", anchorBadge(r.anchor)]) },
-      { title: t("calls.model_mode"), cell: r => stack(
-          [h("span", { title: r.slug }, r.model), r.effort ? " · " + r.effort : ""],
-          modeLine(r)) },
-      { title: t("calls.status"), cell: r => r.status === "ok" ? term(r.finish || "ok", lookup("status", r.finish || "ok"))
-          : h("span", { class: r.status === "cancelled" ? "cancelled" : "bad", title: joined(lookup("status", r.status), r.error) }, r.status) },
+      { title: t("common.time"), cell: timeCell },
+      { title: t("calls.who"), cell: whoCell },
+      { title: t("calls.model_mode"), cell: modelCell },
+      { title: t("calls.status"), cell: r => {
+          const count = r.serial ? r.serial.length : 0;
+          if (!count) return statusBadge(r);
+          const open = expandedSerial.has(r.id);
+          return stack(statusBadge(r),
+            h("button", {
+              type: "button",
+              class: "link serial-toggle",
+              "aria-expanded": String(open),
+              title: t("calls.serial.fold.hint"),
+              onclick: () => {
+                if (open) expandedSerial.delete(r.id);
+                else expandedSerial.add(r.id);
+                renderRows();
+              },
+            }, `${open ? "▾" : "▸"} `, t("calls.serial.fold", { count })));
+        } },
       { title: t("calls.tokens"), num: true, cell: r => tokensCell(r) },
       { title: t("calls.cost"), num: true, hint: t("calls.cost.hint"), cell: r => !r.input && !r.output ? h("span", { class: "muted" }, "—") : stack(fmt.usd(r.cost_usd),
           quotaCell(r)) },
       // Only while some request has captured calls; the column is empty otherwise.
-      ...(rows.some(r => r.upstream > 0) ? [{ title: t("upstream.column"), cell: r => r.upstream > 0
+      ...(anyUpstream ? [{ title: t("upstream.column"), cell: r => r.upstream > 0
         ? h("a", { href: "#upstream/" + r.id }, t("upstream.open", { count: r.upstream })) : null }] : []),
-    ], rows),
-    page.length === 100 ? h("button", { style: "margin-top:8px", onclick: e => guarded(() => loadRows(true), e.target) }, t("calls.load_more")) : null,
+    ], rows, null, serialExpansion),
+    hasMoreRows ? h("button", { style: "margin-top:8px", onclick: e => guarded(() => loadRows(true), e.target) }, t("calls.load_more")) : null,
     h("p", { class: "muted" }, t("calls.requests.note"))));
+  }
+
+  async function loadRows(more) {
+    const before = more && rows.length ? { before: String(rows[rows.length - 1].id) } : {};
+    const page = await api("GET", "requests?" + query({ limit: "100", ...before }));
+    rows = more ? rows.concat(page) : page;
+    hasMoreRows = page.length === 100;
+    renderRows();
   }
 
   async function reload(rangeFrom = Math.floor(since())) {

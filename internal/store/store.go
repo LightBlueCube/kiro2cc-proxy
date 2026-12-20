@@ -141,11 +141,16 @@ var migrations = []string{
 		quota_skip      TEXT NOT NULL DEFAULT '',
 		key_quota_reset INTEGER NOT NULL DEFAULT 0,
 		call_token      TEXT NOT NULL DEFAULT '',
+		parent_id       INTEGER NOT NULL DEFAULT 0,
+		parent_token    TEXT NOT NULL DEFAULT '',
 		session         TEXT NOT NULL DEFAULT ''
 	);
 	CREATE INDEX requests_at ON requests (at);
 	CREATE INDEX requests_key_at ON requests (key_hash, at);
 	CREATE INDEX requests_account_at ON requests (account, quota_group, at);
+	CREATE INDEX requests_parent ON requests (parent_id) WHERE parent_id != 0;
+	CREATE INDEX requests_call_token ON requests (call_token) WHERE call_token != '';
+	CREATE INDEX requests_pending_parent ON requests (parent_token) WHERE parent_token != '' AND parent_id = 0;
 	CREATE TABLE key_usage (
 		key_hash TEXT NOT NULL,
 		grp      TEXT NOT NULL,
@@ -389,12 +394,66 @@ func (s *Store) migrate() error {
 	if err := dropLegacyArgonPool(tx); err != nil {
 		return err
 	}
+	if len(reqCols) > 0 && !reqCols["parent_id"] {
+		if err := backfillSerialParents(tx); err != nil {
+			return err
+		}
+	}
 	if version < len(migrations) {
 		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, len(migrations))); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+// backfillSerialParents links historical 0-token serial tool-call continuations
+// to the tool-call request in the same session that made the model call.
+func backfillSerialParents(tx *sql.Tx) error {
+	rows, err := tx.Query(`SELECT id, key_hash, account, session, mode, status, finish, input, output
+		FROM requests WHERE session != '' ORDER BY session, id ASC`)
+	if err != nil {
+		return err
+	}
+	type link struct{ childID, parentID int64 }
+	var links []link
+	var curKey, curAccount, curSession string
+	var originID int64
+	for rows.Next() {
+		var id, input, output int64
+		var keyHash, account, session, mode, status, finish string
+		if err := rows.Scan(&id, &keyHash, &account, &session, &mode, &status, &finish, &input, &output); err != nil {
+			rows.Close()
+			return err
+		}
+		if session != curSession || account != curAccount || keyHash != curKey {
+			curKey, curAccount, curSession = keyHash, account, session
+			originID = 0
+		}
+		isToolCalls := status == StatusOK && finish == "tool_calls"
+		hasTokens := input > 0 || output > 0
+		if isToolCalls && hasTokens {
+			originID = id
+			continue
+		}
+		if isToolCalls && !hasTokens && mode == "continue" && originID != 0 {
+			links = append(links, link{childID: id, parentID: originID})
+			continue
+		}
+		originID = 0
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	for _, l := range links {
+		if _, err := tx.Exec(`UPDATE requests SET parent_id = ? WHERE id = ?`, l.parentID, l.childID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // applySchema creates missing tables, adds missing columns with their

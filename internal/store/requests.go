@@ -47,12 +47,20 @@ type Request struct {
 	QuotaSkip QuotaSkip
 	// CallToken ties the request to the upstream calls captured for it.
 	CallToken string
+	// ParentID and ParentToken tie a 0-token serial tool-call continuation
+	// to the request that made the model call; AddRequest resolves ParentID
+	// from ParentToken when ParentID is 0.
+	ParentID    int64
+	ParentToken string
 	// Session is the ACP session that served the request, empty when no
 	// attempt started.
 	Session string
 	// Upstream counts the request's captured upstream calls still kept;
 	// Requests fills it, AddRequest ignores it.
 	Upstream int
+	// Serial holds the 0-token serial tool-call continuations of this
+	// request in chronological order; Requests fills it, AddRequest ignores it.
+	Serial []Request
 }
 
 // QuotaSkip is why a request's quota use cannot be attributed.
@@ -99,34 +107,59 @@ const requestKeyNameAggExpr = `COALESCE((SELECT name FROM api_keys WHERE hash = 
 const requestAccountNameExpr = `COALESCE((SELECT name FROM accounts WHERE id = requests.account), NULLIF(requests.account_name, ''), requests.account)`
 
 const requestColumns = `id, at, key_hash, ` + requestKeyNameExpr + `, account, ` + requestAccountNameExpr + `, model, slug, effort, api, stream, anchor, mode, replay_reason, status, error, finish,
-	duration_ms, ttft_ms, input, cached, output, reasoning, cost_usd, quota_group, quota_used, quota_skip, call_token, session`
+	duration_ms, ttft_ms, input, cached, output, reasoning, cost_usd, quota_group, quota_used, quota_skip, call_token, parent_id, parent_token, session`
+
+// topLevelRequestCond excludes 0-token serial tool-call continuations folded
+// into their origin request.
+const topLevelRequestCond = `parent_id = 0 AND parent_token = ''`
 
 // AddRequest stores the request, adds its cost to the key's spend, and
-// counts it in the key's totals when it succeeded.
+// counts it in the key's totals when it succeeded and is not a folded serial
+// tool-call continuation.
 func (s *Store) AddRequest(ctx context.Context, r Request) error {
 	var ttft sql.NullInt64
 	if r.TTFT != nil {
 		ttft = sql.NullInt64{Int64: r.TTFT.Milliseconds(), Valid: true}
 	}
+	isSerial := r.ParentID != 0 || r.ParentToken != ""
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, `INSERT INTO requests (at, key_hash, key_name, account, account_name, model, slug, effort, api, stream, anchor, mode, replay_reason, status, error, finish,
-		duration_ms, ttft_ms, input, cached, output, reasoning, cost_usd, quota_group, call_token, session) VALUES (?, ?, COALESCE((SELECT name FROM api_keys WHERE hash = ?), ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+
+	if r.ParentID == 0 && r.ParentToken != "" {
+		err := tx.QueryRowContext(ctx, `SELECT id FROM requests WHERE call_token = ? ORDER BY id DESC LIMIT 1`, r.ParentToken).Scan(&r.ParentID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+	}
+
+	res, err := tx.ExecContext(ctx, `INSERT INTO requests (at, key_hash, key_name, account, account_name, model, slug, effort, api, stream, anchor, mode, replay_reason, status, error, finish,
+		duration_ms, ttft_ms, input, cached, output, reasoning, cost_usd, quota_group, call_token, parent_id, parent_token, session) VALUES (?, ?, COALESCE((SELECT name FROM api_keys WHERE hash = ?), ?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.At.UnixMilli(), r.KeyHash, r.KeyHash, r.KeyName, r.Account, r.AccountName, r.Model, r.Slug, r.Effort, r.API, r.Stream, r.Anchor, r.Mode, r.ReplayReason, r.Status, r.Error, r.Finish,
-		r.Duration.Milliseconds(), ttft, r.Input, r.Cached, r.Output, r.Reasoning, r.CostUSD, r.QuotaGroup, r.CallToken, r.Session)
+		r.Duration.Milliseconds(), ttft, r.Input, r.Cached, r.Output, r.Reasoning, r.CostUSD, r.QuotaGroup, r.CallToken, r.ParentID, r.ParentToken, r.Session)
 	if err != nil {
 		return err
 	}
+
+	if r.CallToken != "" {
+		insertedID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE requests SET parent_id = ? WHERE parent_token = ? AND parent_id = 0`, insertedID, r.CallToken); err != nil {
+			return err
+		}
+	}
+
 	if !IsSystemKey(r.KeyHash) && r.CostUSD != nil && *r.CostUSD > 0 {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO key_usage (key_hash, grp, cost_usd) VALUES (?, ?, ?)
 			ON CONFLICT (key_hash, grp) DO UPDATE SET cost_usd = cost_usd + excluded.cost_usd`, r.KeyHash, r.QuotaGroup, *r.CostUSD); err != nil {
 			return err
 		}
 	}
-	if !IsSystemKey(r.KeyHash) && r.Status == StatusOK {
+	if !IsSystemKey(r.KeyHash) && r.Status == StatusOK && !isSerial {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO key_totals (key_hash, model, requests, input, output) VALUES (?, ?, 1, ?, ?)
 			ON CONFLICT (key_hash, model) DO UPDATE SET requests = requests + 1, input = input + excluded.input, output = output + excluded.output`,
 			r.KeyHash, r.Model, r.Input, r.Output); err != nil {
@@ -146,7 +179,7 @@ type RequestFilter struct {
 }
 
 func (f RequestFilter) where() (string, []any) {
-	var conds []string
+	conds := []string{topLevelRequestCond}
 	var args []any
 	add := func(cond string, arg any) {
 		conds = append(conds, cond)
@@ -167,30 +200,61 @@ func (f RequestFilter) where() (string, []any) {
 	if !f.Until.IsZero() {
 		add("at < ?", f.Until.UnixMilli())
 	}
-	if len(conds) == 0 {
-		return "", nil
-	}
 	return " WHERE " + strings.Join(conds, " AND "), args
 }
 
-// Requests lists matching requests newest first, at most limit, older than
-// beforeID when it is set.
+// Requests lists matching top-level requests newest first, at most limit,
+// older than beforeID when it is set, with each request's folded serial
+// tool-call continuations attached in chronological order.
 func (s *Store) Requests(ctx context.Context, f RequestFilter, beforeID int64, limit int) ([]Request, error) {
 	where, args := f.where()
 	if beforeID > 0 {
-		if where == "" {
-			where = " WHERE id < ?"
-		} else {
-			where += " AND id < ?"
-		}
+		where += " AND id < ?"
 		args = append(args, beforeID)
 	}
+	cutoff := upstreamCutoff()
 	upstream := `(SELECT COUNT(*) FROM upstream_calls u WHERE u.call_token = requests.call_token AND requests.call_token != '' AND u.at >= ?)`
-	args = append([]any{upstreamCutoff()}, args...)
-	rows, err := s.db.QueryContext(ctx, `SELECT `+requestColumns+`, `+upstream+` FROM requests`+where+` ORDER BY id DESC LIMIT ?`, append(args, limit)...)
+	topArgs := append([]any{cutoff}, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+requestColumns+`, `+upstream+` FROM requests`+where+` ORDER BY id DESC LIMIT ?`, append(topArgs, limit)...)
 	if err != nil {
 		return nil, err
 	}
+	out, err := scanRequests(rows)
+	if err != nil || len(out) == 0 {
+		return out, err
+	}
+
+	placeholders := make([]string, len(out))
+	childArgs := make([]any, 0, len(out)+2)
+	childArgs = append(childArgs, cutoff)
+	byID := make(map[int64]int, len(out))
+	for i := range out {
+		placeholders[i] = "?"
+		childArgs = append(childArgs, out[i].ID)
+		byID[out[i].ID] = i
+	}
+	childWhere := ` WHERE parent_id IN (` + strings.Join(placeholders, ",") + `)`
+	if f.KeyHash != "" {
+		childWhere += ` AND key_hash = ?`
+		childArgs = append(childArgs, f.KeyHash)
+	}
+	childRows, err := s.db.QueryContext(ctx, `SELECT `+requestColumns+`, `+upstream+` FROM requests`+childWhere+` ORDER BY id ASC`, childArgs...)
+	if err != nil {
+		return nil, err
+	}
+	children, err := scanRequests(childRows)
+	if err != nil {
+		return nil, err
+	}
+	for _, child := range children {
+		if idx, ok := byID[child.ParentID]; ok {
+			out[idx].Serial = append(out[idx].Serial, child)
+		}
+	}
+	return out, nil
+}
+
+func scanRequests(rows *sql.Rows) ([]Request, error) {
 	defer rows.Close()
 	var out []Request
 	for rows.Next() {
@@ -199,7 +263,7 @@ func (s *Store) Requests(ctx context.Context, f RequestFilter, beforeID int64, l
 		var ttft sql.NullInt64
 		var cost, quota sql.NullFloat64
 		if err := rows.Scan(&r.ID, &at, &r.KeyHash, &r.KeyName, &r.Account, &r.AccountName, &r.Model, &r.Slug, &r.Effort, &r.API, &r.Stream, &r.Anchor, &r.Mode, &r.ReplayReason, &r.Status, &r.Error, &r.Finish,
-			&duration, &ttft, &r.Input, &r.Cached, &r.Output, &r.Reasoning, &cost, &r.QuotaGroup, &quota, &r.QuotaSkip, &r.CallToken, &r.Session, &r.Upstream); err != nil {
+			&duration, &ttft, &r.Input, &r.Cached, &r.Output, &r.Reasoning, &cost, &r.QuotaGroup, &quota, &r.QuotaSkip, &r.CallToken, &r.ParentID, &r.ParentToken, &r.Session, &r.Upstream); err != nil {
 			return nil, err
 		}
 		r.At, r.Duration = time.UnixMilli(at), time.Duration(duration)*time.Millisecond
@@ -316,7 +380,7 @@ type RequestKey struct {
 // RequestKeys lists the keys of requests since the given time by name,
 // for filter menus.
 func (s *Store) RequestKeys(ctx context.Context, since time.Time) ([]RequestKey, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key_hash, `+requestKeyNameAggExpr+` FROM requests WHERE at >= ? GROUP BY 1 ORDER BY 2, 1`, since.UnixMilli())
+	rows, err := s.db.QueryContext(ctx, `SELECT key_hash, `+requestKeyNameAggExpr+` FROM requests WHERE `+topLevelRequestCond+` AND at >= ? GROUP BY 1 ORDER BY 2, 1`, since.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -342,11 +406,7 @@ type RequestAccount struct {
 // filter menus.
 func (s *Store) RequestAccounts(ctx context.Context, f RequestFilter) ([]RequestAccount, error) {
 	where, args := f.where()
-	if where == "" {
-		where = " WHERE account != ''"
-	} else {
-		where += " AND account != ''"
-	}
+	where += " AND account != ''"
 	rows, err := s.db.QueryContext(ctx, `SELECT account, COALESCE((SELECT name FROM accounts WHERE id = requests.account), NULLIF(MAX(account_name), ''), account)
 		FROM requests`+where+` GROUP BY 1 ORDER BY 2, 1`, args...)
 	if err != nil {
@@ -372,11 +432,7 @@ func (s *Store) Distinct(ctx context.Context, by SummaryBy, f RequestFilter) ([]
 		return nil, fmt.Errorf("unknown column %q", by)
 	}
 	where, args := f.where()
-	if where == "" {
-		where = " WHERE " + column + " != ''"
-	} else {
-		where += " AND " + column + " != ''"
-	}
+	where += " AND " + column + " != ''"
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT `+column+` FROM requests`+where+` ORDER BY 1`, args...)
 	if err != nil {
 		return nil, err
@@ -617,11 +673,7 @@ type QuotaUse struct {
 // hash, account, and quota group.
 func (s *Store) QuotaUses(ctx context.Context, f RequestFilter) ([]QuotaUse, error) {
 	where, args := f.where()
-	if where == "" {
-		where = " WHERE quota_used IS NOT NULL"
-	} else {
-		where += " AND quota_used IS NOT NULL"
-	}
+	where += " AND quota_used IS NOT NULL"
 	nameExpr := `COALESCE((SELECT name FROM accounts WHERE id = requests.account), NULLIF(MAX(requests.account_name), ''), requests.account)`
 	rows, err := s.db.QueryContext(ctx, `SELECT key_hash, `+requestKeyNameAggExpr+`, account, `+nameExpr+`, quota_group, SUM(quota_used) FROM requests`+where+`
 		GROUP BY 1, 3, 5 ORDER BY 4, 3, 5, 2`, args...)
@@ -707,6 +759,9 @@ func (s *Store) Prune(ctx context.Context, before time.Time) error {
 		if _, err := s.db.ExecContext(ctx, `DELETE FROM `+table+` WHERE at < ?`, cutoff); err != nil {
 			return fmt.Errorf("prune %s: %w", table, err)
 		}
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM requests WHERE parent_id != 0 AND parent_id NOT IN (SELECT id FROM requests)`); err != nil {
+		return fmt.Errorf("prune serial requests: %w", err)
 	}
 	return nil
 }

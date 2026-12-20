@@ -396,3 +396,34 @@ func TestRecordErrorStatuses(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordSerialContinuationFoldsUnderOrigin(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	rec := NewRecorder(st, DefaultPrices, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx := context.Background()
+	t0 := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+
+	rec.Record(gateway.Record{
+		At: t0, KeyHash: "k1", KeyName: "alice", Account: "a1", Model: "gemini-3.8-flash", QuotaGroup: "gemini",
+		Mode: gateway.ModeFresh, Finish: conv.FinishToolCalls,
+		Usage: &conv.Usage{PromptTokens: 1000, CompletionTokens: 100}, CallToken: "tok-origin", SessionID: "s1",
+	})
+	rec.Record(gateway.Record{
+		At: t0.Add(time.Second), KeyHash: "k1", KeyName: "alice", Account: "a1", Model: "gemini-3.8-flash", QuotaGroup: "gemini",
+		Mode: gateway.ModeContinue, Finish: conv.FinishToolCalls,
+		Usage: &conv.Usage{}, CallToken: "tok-step-1", ParentToken: "tok-origin", SessionID: "s1",
+	})
+
+	rows, err := st.Requests(ctx, store.RequestFilter{KeyHash: "k1"}, 0, 10)
+	if err != nil || len(rows) != 1 || len(rows[0].Serial) != 1 || rows[0].Serial[0].CallToken != "tok-step-1" {
+		t.Fatalf("rows = %+v, %v; want 1 top-level row with 1 folded child", rows, err)
+	}
+	totals, err := st.KeyTotals(ctx, "k1")
+	if err != nil || len(totals) != 1 || totals[0].Requests != 1 {
+		t.Fatalf("KeyTotals = %+v, %v; want Requests=1", totals, err)
+	}
+}
