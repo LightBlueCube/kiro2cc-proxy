@@ -9,12 +9,17 @@
 package admin
 
 import (
+	"cmp"
+	"compress/gzip"
 	"embed"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 
 	"agyrelay/internal/control"
@@ -168,7 +173,149 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.proxies.ViaHTTPS(r) {
 		header.Set("Strict-Transport-Security", "max-age=31536000")
 	}
+	if r.Method != http.MethodHead && r.Header.Get("Range") == "" && r.URL.Path != "/admin/api/logs/stream" {
+		header.Add("Vary", "Accept-Encoding")
+		if acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			gw := &gzipResponseWriter{ResponseWriter: w}
+			defer gw.finish()
+			h.mux.ServeHTTP(gw, r)
+			return
+		}
+	}
 	h.mux.ServeHTTP(w, r)
+}
+
+const minGzipBytes = 1024
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return zw
+	},
+}
+
+func acceptsGzip(header string) bool {
+	for part := range strings.SplitSeq(header, ",") {
+		name, params, _ := strings.Cut(strings.TrimSpace(part), ";")
+		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			continue
+		}
+		allowed := true
+		for p := range strings.SplitSeq(params, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+				q := strings.TrimSpace(v)
+				if q == "0" || q == "0.0" || q == "0.00" || q == "0.000" {
+					allowed = false
+				}
+			}
+		}
+		if allowed {
+			return true
+		}
+	}
+	return false
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+	passthrough bool
+	buf         []byte
+	zw          *gzip.Writer
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.status = code
+	g.wroteHeader = true
+	h := g.Header()
+	noBody := code < 200 || code == http.StatusNoContent || code == http.StatusNotModified
+	isSSE := strings.HasPrefix(h.Get("Content-Type"), "text/event-stream")
+	if noBody || isSSE || h.Get("Content-Encoding") != "" {
+		g.passthrough = true
+		g.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.passthrough {
+		return g.ResponseWriter.Write(p)
+	}
+	if g.zw != nil {
+		return g.zw.Write(p)
+	}
+	if len(g.buf)+len(p) < minGzipBytes {
+		g.buf = append(g.buf, p...)
+		return len(p), nil
+	}
+	h := g.Header()
+	if h.Get("Content-Type") == "" {
+		sample := append(g.buf[:len(g.buf):len(g.buf)], p...)
+		if len(sample) > 512 {
+			sample = sample[:512]
+		}
+		h.Set("Content-Type", http.DetectContentType(sample))
+	}
+	h.Del("Content-Length")
+	h.Set("Content-Encoding", "gzip")
+	g.ResponseWriter.WriteHeader(cmp.Or(g.status, http.StatusOK))
+
+	zw := gzipWriterPool.Get().(*gzip.Writer)
+	zw.Reset(g.ResponseWriter)
+	g.zw = zw
+	if len(g.buf) > 0 {
+		if _, err := zw.Write(g.buf); err != nil {
+			g.buf = nil
+			return 0, err
+		}
+		g.buf = nil
+	}
+	return zw.Write(p)
+}
+
+func (g *gzipResponseWriter) Flush() {
+	if g.zw != nil {
+		_ = g.zw.Flush()
+	} else if !g.passthrough {
+		g.passthrough = true
+		if g.wroteHeader || len(g.buf) > 0 {
+			g.ResponseWriter.WriteHeader(cmp.Or(g.status, http.StatusOK))
+		}
+		if len(g.buf) > 0 {
+			_, _ = g.ResponseWriter.Write(g.buf)
+			g.buf = nil
+		}
+	}
+	if flusher, ok := g.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (g *gzipResponseWriter) finish() {
+	if g.zw != nil {
+		_ = g.zw.Close()
+		g.zw.Reset(io.Discard)
+		gzipWriterPool.Put(g.zw)
+		g.zw = nil
+		return
+	}
+	if g.passthrough {
+		return
+	}
+	if g.wroteHeader || len(g.buf) > 0 {
+		g.ResponseWriter.WriteHeader(cmp.Or(g.status, http.StatusOK))
+	}
+	if len(g.buf) > 0 {
+		_, _ = g.ResponseWriter.Write(g.buf)
+		g.buf = nil
+	}
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {

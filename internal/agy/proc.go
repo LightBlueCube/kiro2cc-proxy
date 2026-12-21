@@ -150,6 +150,11 @@ type Proc struct {
 	// lastActive is when the process was last handed to a caller, or last
 	// opened or closed a session; RetireIfIdle measures idleness from it.
 	lastActive time.Time
+
+	logMu        sync.Mutex
+	frontLogPath string
+	workerLogs   map[int]string
+	knownWorkers int
 }
 
 // StartProc spawns agy and completes the initialize handshake.

@@ -1321,3 +1321,128 @@ func TestBackfillSerialParentsOnUpgrade(t *testing.T) {
 		t.Fatalf("Summarize(h1) after upgrade = %+v, %v; want 5 top-level requests", sums, err)
 	}
 }
+
+func TestCriticalQueriesUseIndexesAndReadPoolDoesNotBlockOnWriteTx(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	cases := []struct {
+		name      string
+		query     string
+		args      []any
+		wantIndex string
+	}{
+		{
+			name:      "AddRequest parent lookup",
+			query:     `SELECT id FROM requests WHERE call_token != '' AND call_token = ? ORDER BY id DESC LIMIT 1`,
+			args:      []any{"tok"},
+			wantIndex: "requests_call_token",
+		},
+		{
+			name:      "AddRequest pending parent update",
+			query:     `UPDATE requests SET parent_id = ? WHERE parent_token != '' AND parent_token = ? AND parent_id = 0`,
+			args:      []any{1, "tok"},
+			wantIndex: "requests_pending_parent",
+		},
+		{
+			name:      "Requests serial children",
+			query:     `SELECT id FROM requests WHERE parent_id != 0 AND parent_id IN (?, ?) ORDER BY id ASC`,
+			args:      []any{1, 2},
+			wantIndex: "requests_parent",
+		},
+		{
+			name:      "AccountGroupUsage time-bounded",
+			query:     `SELECT model, COUNT(*) FROM requests WHERE account = ? AND quota_group = ? AND at >= ? AND at + duration_ms >= ? AND input + output > 0 GROUP BY model`,
+			args:      []any{"a", "g", int64(100), int64(200)},
+			wantIndex: "requests_account_at (account=? AND quota_group=? AND at>?)",
+		},
+		{
+			name:      "ExpirePendingQuota partial index",
+			query:     `UPDATE requests SET quota_skip = ? WHERE quota_used IS NULL AND quota_skip = '' AND input + output > 0 AND at + duration_ms <= ?`,
+			args:      []any{"failed", int64(100)},
+			wantIndex: "requests_unsettled",
+		},
+		{
+			name:      "HasUnsettledQuota partial index",
+			query:     `SELECT EXISTS (SELECT 1 FROM requests WHERE account = ? AND quota_used IS NULL AND quota_skip = '' AND input + output > 0)`,
+			args:      []any{"a"},
+			wantIndex: "requests_unsettled",
+		},
+		{
+			name:      "Prune quota_samples index",
+			query:     `DELETE FROM quota_samples WHERE at < ?`,
+			args:      []any{int64(100)},
+			wantIndex: "quota_samples_at",
+		},
+		{
+			name:      "Batch upstream counts covering index",
+			query:     `SELECT call_token, COUNT(*) FROM upstream_calls WHERE call_token != '' AND call_token IN (?, ?) AND at >= ? GROUP BY call_token`,
+			args:      []any{"t1", "t2", int64(100)},
+			wantIndex: "COVERING INDEX upstream_calls_token_at",
+		},
+		{
+			name:      "FilterValues time-bounded",
+			query:     `SELECT key_hash, key_name, model, account, account_name FROM requests WHERE parent_id = 0 AND parent_token = '' AND at >= ?`,
+			args:      []any{int64(100)},
+			wantIndex: "requests_at (at>?)",
+		},
+	}
+	for _, tc := range cases {
+		rows, err := st.db.Query(`EXPLAIN QUERY PLAN `+tc.query, tc.args...)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		var plan strings.Builder
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			plan.WriteString(detail + "\n")
+		}
+		rows.Close()
+		if !strings.Contains(plan.String(), tc.wantIndex) {
+			t.Errorf("%s plan = %q, want %q", tc.name, plan.String(), tc.wantIndex)
+		}
+	}
+
+	now := time.Now().Truncate(time.Second)
+	tokenHash := []byte("0123456789abcdef0123456789abcdef")
+	if err := st.AddAdminSession(ctx, AdminSession{
+		TokenHash: tokenHash, PublicID: "p1", CSRF: "c1",
+		CreatedAt: now, SeenAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AddRequest(ctx, Request{
+		At: now, KeyHash: "h1", KeyName: "alice", Account: "a1", AccountName: "Main", Model: "m1", Status: StatusOK,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold an active write lock on st.db and verify st.ro serves reads without waiting.
+	tx, err := st.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO audit (at, ip, action, detail) VALUES (1, '127.0.0.1', 'test', '')`); err != nil {
+		t.Fatal(err)
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	if _, err := st.AdminSession(readCtx, tokenHash); err != nil {
+		t.Fatalf("AdminSession blocked or failed during active write tx: %v", err)
+	}
+	keys, models, accounts, err := st.FilterValues(readCtx, RequestFilter{Since: now.Add(-time.Minute)})
+	if err != nil || len(keys) != 1 || len(models) != 1 || len(accounts) != 1 {
+		t.Fatalf("FilterValues during write tx = (%v, %v, %v, %v)", keys, models, accounts, err)
+	}
+}

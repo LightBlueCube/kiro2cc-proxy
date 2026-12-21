@@ -2,6 +2,7 @@ package admin
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -56,6 +57,7 @@ type env struct {
 	gw     *gateway.Gateway
 	p      *pool.Pool
 	egress *egress.Server
+	logs   *logbuf.Buffer
 	// flags is the risk-control flags the gateway and control share.
 	flags *promptflags.Flags
 	// accounts holds the account HOME directories.
@@ -122,7 +124,7 @@ func newEnv(t *testing.T) *env {
 		b.Close()
 		st.Close()
 	})
-	return &env{t: t, url: srv.URL, st: st, ctl: ctl, gw: gw, p: p, egress: outbound, flags: flags, accounts: filepath.Join(dir, "accounts")}
+	return &env{t: t, url: srv.URL, st: st, ctl: ctl, gw: gw, p: p, egress: outbound, logs: logs, flags: flags, accounts: filepath.Join(dir, "accounts")}
 }
 
 type client struct {
@@ -2248,5 +2250,139 @@ func TestRequestsAPIFoldsSerialToolCalls(t *testing.T) {
 	var kv userKeyView
 	if userKey.status != http.StatusOK || json.Unmarshal([]byte(userKey.raw), &kv) != nil || kv.Key.Totals.Requests != 2 {
 		t.Fatalf("user key totals = %d %s, want requests=2", userKey.status, userKey.raw)
+	}
+}
+
+func TestLogScrollPaginationAndGzipCompression(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if err := SetPassword(ctx, e.st, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	c := e.client("203.0.113.1")
+	c.login(testPassword)
+
+	logger := slog.New(logbuf.NewHandler(e.logs, slog.NewTextHandler(io.Discard, nil), slog.LevelDebug)).With("component", "gateway")
+	for i := 0; i < 30; i++ {
+		logger.Info(fmt.Sprintf("entry-%02d %s", i, strings.Repeat("x", 80)), "account", "main")
+	}
+
+	var newest []logbuf.Entry
+	r := c.do("GET", "/admin/api/logs?level=info&component=gateway&limit=5", nil, nil)
+	if r.status != http.StatusOK || json.Unmarshal([]byte(r.raw), &newest) != nil || len(newest) != 5 || !strings.HasPrefix(newest[4].Message, "entry-29 ") {
+		t.Fatalf("newest page = %d %s", r.status, r.raw)
+	}
+	var older []logbuf.Entry
+	r = c.do("GET", fmt.Sprintf("/admin/api/logs?level=info&component=gateway&before=%d&limit=5", newest[0].Seq), nil, nil)
+	if r.status != http.StatusOK || json.Unmarshal([]byte(r.raw), &older) != nil || len(older) != 5 || older[4].Seq != newest[0].Seq-1 {
+		t.Fatalf("older page = %d %s", r.status, r.raw)
+	}
+	for _, bad := range []string{"before=0", "before=-1", "before=5&after=1"} {
+		if badResp := c.do("GET", "/admin/api/logs?"+bad, nil, nil); badResp.status != http.StatusBadRequest {
+			t.Fatalf("logs?%s = %d, want 400", bad, badResp.status)
+		}
+	}
+
+	// Worker agy log file limit + entries cursor pagination.
+	add := c.do("POST", "/admin/api/accounts", map[string]any{"name": "main"}, nil)
+	id := add.body["id"].(string)
+	agyDir := filepath.Join(e.accounts, id, ".gemini", "antigravity-cli", "log")
+	if err := os.MkdirAll(agyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Truncate(time.Second)
+	for i := 0; i < 3; i++ {
+		path := filepath.Join(agyDir, fmt.Sprintf("acp-worker-20261220_09000%d-%d.log", i, 900000+i))
+		content := fmt.Sprintf("I1220 09:00:0%d.100000 1 w.go:1] file%d-a\nW1220 09:00:0%d.200000 1 w.go:2] file%d-b\n", i, i, i, i)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := base.Add(time.Duration(i) * time.Second)
+		if err := os.Chtimes(path, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var fileList struct {
+		Files []agyLogFileView `json:"files"`
+		Total int              `json:"total"`
+	}
+	rf := c.do("GET", "/admin/api/workers/"+id+"/logs?limit=2", nil, nil)
+	if rf.status != http.StatusOK || json.Unmarshal([]byte(rf.raw), &fileList) != nil || len(fileList.Files) != 2 || fileList.Total != 3 {
+		t.Fatalf("worker logs limit=2 = %d %s", rf.status, rf.raw)
+	}
+
+	var collected []string
+	cursor := ""
+	for range 5 {
+		q := "/admin/api/workers/" + id + "/logs/entries?limit=2"
+		if cursor != "" {
+			q += "&before=" + url.QueryEscape(cursor)
+		}
+		re := c.do("GET", q, nil, nil)
+		if re.status != http.StatusOK {
+			t.Fatalf("entries(%q) = %d %s", cursor, re.status, re.raw)
+		}
+		var page struct {
+			Entries    []agyLogEntryView `json:"entries"`
+			NextBefore string            `json:"next_before"`
+		}
+		if err := json.Unmarshal([]byte(re.raw), &page); err != nil {
+			t.Fatal(err)
+		}
+		var texts []string
+		for _, ent := range page.Entries {
+			texts = append(texts, ent.Text[strings.LastIndex(ent.Text, "] ")+2:])
+		}
+		collected = append(texts, collected...)
+		if page.NextBefore == "" {
+			break
+		}
+		cursor = page.NextBefore
+	}
+	wantTexts := []string{"file0-a", "file0-b", "file1-a", "file1-b", "file2-a", "file2-b"}
+	if !slices.Equal(collected, wantTexts) {
+		t.Fatalf("paginated worker entries = %v, want %v", collected, wantTexts)
+	}
+	if bad := c.do("GET", "/admin/api/workers/"+id+"/logs/entries?before=invalid", nil, nil); bad.status != http.StatusBadRequest {
+		t.Fatalf("bad worker cursor = %d, want 400", bad.status)
+	}
+
+	// Verify transparent gzip compression on >= 1 KiB responses with DisableCompression transport.
+	rawClient := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	req, _ := http.NewRequest("GET", e.url+"/admin/api/logs?level=info&limit=30", nil)
+	req.Header.Set("CF-Connecting-IP", "203.0.113.1")
+	req.Header.Set("Cookie", cookieName+"="+c.cookie)
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := rawClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", got)
+	}
+	zr, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	decoded, err := io.ReadAll(zr)
+	_ = zr.Close()
+	if err != nil || !strings.Contains(string(decoded), "entry-29") {
+		t.Fatalf("decoded gzipped logs err=%v len=%d", err, len(decoded))
+	}
+
+	// Explicit gzip;q=0 must stay uncompressed.
+	reqPlain, _ := http.NewRequest("GET", e.url+"/admin/api/logs?level=info&limit=30", nil)
+	reqPlain.Header.Set("CF-Connecting-IP", "203.0.113.1")
+	reqPlain.Header.Set("Cookie", cookieName+"="+c.cookie)
+	reqPlain.Header.Set("Accept-Encoding", "gzip;q=0")
+	respPlain, err := rawClient.Do(reqPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respPlain.Body.Close()
+	if got := respPlain.Header.Get("Content-Encoding"); got != "" {
+		t.Fatalf("gzip;q=0 Content-Encoding = %q, want empty", got)
 	}
 }

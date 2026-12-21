@@ -1,10 +1,10 @@
 package admin
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -131,20 +131,21 @@ func parseResponse(body []byte, status int) responseView {
 		view.Text = string(body)
 		return view
 	}
-	chunks, skipped := splitChunks(body)
-	view.Skipped = skipped
-	if len(chunks) == 0 {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
 		view.Text = string(body)
 		return view
 	}
-	for _, raw := range chunks {
+
+	merger := partMerger{parts: view.Parts}
+	validChunks := 0
+	consume := func(raw []byte) {
 		var chunk streamChunk
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.UseNumber()
-		if err := decoder.Decode(&chunk); err != nil {
+		if !decodeExactJSON(raw, &chunk) {
 			view.Skipped++
-			continue
+			return
 		}
+		validChunks++
 		part := chunk.chunkBody
 		if chunk.Response != nil {
 			part = *chunk.Response
@@ -153,65 +154,113 @@ func parseResponse(body []byte, status int) responseView {
 			view.Usage = part.UsageMetadata
 		}
 		if len(part.Candidates) == 0 {
-			continue
+			return
 		}
 		candidate := part.Candidates[0]
 		if candidate.FinishReason != "" {
 			view.FinishReason = candidate.FinishReason
 		}
 		for _, p := range candidate.Content.Parts {
-			view.Parts = appendPart(view.Parts, p)
+			merger.add(p)
 		}
 	}
+
+	handled := false
+	if bytes.HasPrefix(trimmed, []byte("[")) {
+		var array []json.RawMessage
+		if json.Unmarshal(trimmed, &array) == nil && len(array) > 0 {
+			handled = true
+			for _, raw := range array {
+				consume(raw)
+			}
+		}
+	} else if bytes.HasPrefix(trimmed, []byte("{")) {
+		var chunk streamChunk
+		if decodeExactJSON(trimmed, &chunk) {
+			handled = true
+			validChunks = 1
+			part := chunk.chunkBody
+			if chunk.Response != nil {
+				part = *chunk.Response
+			}
+			if len(part.UsageMetadata) > 0 && string(part.UsageMetadata) != "null" {
+				view.Usage = part.UsageMetadata
+			}
+			if len(part.Candidates) > 0 {
+				candidate := part.Candidates[0]
+				if candidate.FinishReason != "" {
+					view.FinishReason = candidate.FinishReason
+				}
+				for _, p := range candidate.Content.Parts {
+					merger.add(p)
+				}
+			}
+		}
+	}
+	if !handled {
+		rest := body
+		for len(rest) > 0 {
+			line, tail, _ := bytes.Cut(rest, []byte("\n"))
+			rest = tail
+			payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+			payload = bytes.TrimSpace(payload)
+			if !ok || len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+				continue
+			}
+			consume(payload)
+		}
+	}
+
+	if validChunks == 0 {
+		view.Parts = []map[string]any{}
+		view.Text = string(body)
+		return view
+	}
+	merger.flush()
+	view.Parts = merger.parts
 	return view
 }
 
-// splitChunks cuts a body into the JSON values of its chunks and counts
-// the stream lines that carried none.
-func splitChunks(body []byte) (chunks []json.RawMessage, skipped int) {
-	trimmed := bytes.TrimSpace(body)
-	if bytes.HasPrefix(trimmed, []byte("[")) {
-		if err := json.Unmarshal(trimmed, &chunks); err == nil {
-			return chunks, 0
-		}
-		return nil, 0
+func decodeExactJSON(raw []byte, dst any) bool {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(dst); err != nil {
+		return false
 	}
-	if bytes.HasPrefix(trimmed, []byte("{")) && json.Valid(trimmed) {
-		return []json.RawMessage{trimmed}, 0
-	}
-	scanner := bufio.NewScanner(bytes.NewReader(body))
-	scanner.Buffer(nil, len(body)+1)
-	for scanner.Scan() {
-		payload, ok := strings.CutPrefix(scanner.Text(), "data:")
-		payload = strings.TrimSpace(payload)
-		if !ok || payload == "" || payload == "[DONE]" {
-			continue
-		}
-		if !json.Valid([]byte(payload)) {
-			skipped++
-			continue
-		}
-		chunks = append(chunks, json.RawMessage(payload))
-	}
-	return chunks, skipped
+	var extra any
+	return decoder.Decode(&extra) == io.EOF
 }
 
-// appendPart adds p, joining it to the last part when both are text of
-// the same kind (thought or answer).
-func appendPart(parts []map[string]any, p map[string]any) []map[string]any {
-	if n := len(parts); n > 0 && joinable(parts[n-1], p) {
-		last := parts[n-1]
-		last["text"] = last["text"].(string) + p["text"].(string)
+// partMerger joins adjacent text parts of the same kind (thought or answer) in
+// linear time with a single strings.Builder instead of repeated concatenation.
+type partMerger struct {
+	parts    []map[string]any
+	textPart map[string]any
+	textBuf  strings.Builder
+}
+
+func (m *partMerger) add(p map[string]any) {
+	if m.textPart != nil && isText(p) && m.textPart["thought"] == p["thought"] {
+		m.textBuf.WriteString(p["text"].(string))
 		if sig, ok := p["thoughtSignature"]; ok {
-			last["thoughtSignature"] = sig
+			m.textPart["thoughtSignature"] = sig
 		}
-		return parts
+		return
 	}
-	return append(parts, p)
+	m.flush()
+	if isText(p) {
+		m.textBuf.WriteString(p["text"].(string))
+		m.textPart = p
+	}
+	m.parts = append(m.parts, p)
 }
 
-func joinable(a, b map[string]any) bool {
-	return isText(a) && isText(b) && a["thought"] == b["thought"]
+func (m *partMerger) flush() {
+	if m.textPart != nil {
+		m.textPart["text"] = m.textBuf.String()
+		m.textPart = nil
+		m.textBuf.Reset()
+	}
 }
 
 // isText reports whether the part is only text, with an optional thought

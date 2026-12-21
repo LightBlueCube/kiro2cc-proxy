@@ -1003,26 +1003,26 @@ func (c *Control) RefreshAccount(ctx context.Context, id string) error {
 }
 
 // AgyLogFiles lists the account's agy logs and crash reports, newest
-// first.
-func (c *Control) AgyLogFiles(id string) ([]agy.LogFile, error) {
+// first, up to limit (0 = all), and returns the total file count.
+func (c *Control) AgyLogFiles(ctx context.Context, id string, limit int) ([]agy.LogFile, int, error) {
 	account := c.cfg.Pool.Account(id)
 	if account == nil {
-		return nil, store.ErrNotFound
+		return nil, 0, store.ErrNotFound
 	}
-	return agy.LogFiles(account.GeminiDir())
+	return agy.ListLogFiles(ctx, account.GeminiDir(), limit)
 }
 
-// AgyLogs returns the entries of the account's agy logs that q selects.
-func (c *Control) AgyLogs(id string, q agy.LogQuery) (agy.LogResult, error) {
+// AgyLogs returns a page of entries from the account's agy logs that q selects.
+func (c *Control) AgyLogs(ctx context.Context, id string, q agy.LogQuery) (agy.LogResult, error) {
 	account := c.cfg.Pool.Account(id)
 	if account == nil {
 		return agy.LogResult{}, store.ErrNotFound
 	}
-	result, err := agy.ReadLogs(account.GeminiDir(), q)
+	result, err := agy.ReadLogsPage(ctx, account.GeminiDir(), q)
 	switch {
 	case errors.Is(err, agy.ErrNoLogFile):
 		return agy.LogResult{}, &InputError{"no such log file: " + q.File}
-	case errors.Is(err, agy.ErrLogLevel):
+	case errors.Is(err, agy.ErrLogLevel), errors.Is(err, agy.ErrLogCursor):
 		return agy.LogResult{}, &InputError{err.Error()}
 	}
 	return result, err

@@ -37,7 +37,7 @@ type Account struct {
 }
 
 func (s *Store) Accounts(ctx context.Context) ([]Account, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, env, proxy, paused, pause_reason, priority, dedicated, models, created_at FROM accounts ORDER BY name, id`)
+	rows, err := s.ro.QueryContext(ctx, `SELECT id, name, env, proxy, paused, pause_reason, priority, dedicated, models, created_at FROM accounts ORDER BY name, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +209,7 @@ func scanKey(scan func(dest ...any) error) (Key, error) {
 }
 
 func (s *Store) Keys(ctx context.Context) ([]Key, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+keyColumns+` FROM api_keys ORDER BY created_at, name`)
+	rows, err := s.ro.QueryContext(ctx, `SELECT `+keyColumns+` FROM api_keys ORDER BY created_at, name`)
 	if err != nil {
 		return nil, err
 	}

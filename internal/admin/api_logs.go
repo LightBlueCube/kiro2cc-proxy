@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	defaultLogPage = 500
+	defaultLogPage = 200
 	maxLogPage     = 5000
 	logHeartbeat   = 15 * time.Second
 )
@@ -32,7 +32,7 @@ func logFilter(r *http.Request) (logbuf.Filter, bool) {
 	return f, true
 }
 
-// listLogs returns buffered entries after ?after (a sequence number).
+// listLogs returns buffered entries after ?after or before ?before (sequence numbers).
 func (h *Handler) listLogs(w http.ResponseWriter, r *http.Request) {
 	f, ok := logFilter(r)
 	if !ok {
@@ -40,11 +40,24 @@ func (h *Handler) listLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	after, limit := int64(0), defaultLogPage
-	if raw := q.Get("after"); raw != "" {
+	rawAfter, rawBefore := q.Get("after"), q.Get("before")
+	if rawAfter != "" && rawBefore != "" {
+		writeError(w, http.StatusBadRequest, "after and before cannot be combined")
+		return
+	}
+	var after, before int64
+	limit := defaultLogPage
+	if rawAfter != "" {
 		var err error
-		if after, err = strconv.ParseInt(raw, 10, 64); err != nil {
+		if after, err = strconv.ParseInt(rawAfter, 10, 64); err != nil {
 			writeError(w, http.StatusBadRequest, "after must be a sequence number")
+			return
+		}
+	}
+	if rawBefore != "" {
+		var err error
+		if before, err = strconv.ParseInt(rawBefore, 10, 64); err != nil || before < 1 {
+			writeError(w, http.StatusBadRequest, "before must be a positive sequence number")
 			return
 		}
 	}
@@ -56,7 +69,12 @@ func (h *Handler) listLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	entries := h.logs.Since(after, f, limit)
+	var entries []logbuf.Entry
+	if rawAfter != "" {
+		entries = h.logs.Since(after, f, limit)
+	} else {
+		entries = h.logs.Before(before, f, limit)
+	}
 	if entries == nil {
 		entries = []logbuf.Entry{}
 	}

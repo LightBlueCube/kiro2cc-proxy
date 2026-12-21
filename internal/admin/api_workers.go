@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -201,21 +203,38 @@ type agyLogFileView struct {
 	Modified time.Time `json:"modified"`
 }
 
+const (
+	defaultAgyLogFiles = 200
+	maxAgyLogFiles     = 1000
+)
+
 func (h *Handler) listAgyLogs(w http.ResponseWriter, r *http.Request) {
-	files, err := h.control.AgyLogFiles(r.PathValue("account"))
+	limit := defaultAgyLogFiles
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > maxAgyLogFiles {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("limit must be 1 to %d", maxAgyLogFiles))
+			return
+		}
+		limit = n
+	}
+	files, total, err := h.control.AgyLogFiles(r.Context(), r.PathValue("account"), limit)
 	if err != nil {
+		if r.Context().Err() != nil && errors.Is(err, context.Canceled) {
+			return
+		}
 		h.fail(w, "list agy logs", err)
 		return
 	}
-	out := []agyLogFileView{}
-	for _, f := range files {
-		out = append(out, agyLogFileView{Name: f.Name, Kind: f.Kind, PID: f.PID, Running: f.Running, Size: f.Size, Modified: f.Modified})
+	out := make([]agyLogFileView, len(files))
+	for i, f := range files {
+		out[i] = agyLogFileView{Name: f.Name, Kind: f.Kind, PID: f.PID, Running: f.Running, Size: f.Size, Modified: f.Modified}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"files": out})
+	writeJSON(w, http.StatusOK, map[string]any{"files": out, "total": total})
 }
 
 const (
-	defaultAgyLogEntries = 500
+	defaultAgyLogEntries = 200
 	maxAgyLogEntries     = 5000
 )
 
@@ -225,11 +244,17 @@ type agyLogEntryView struct {
 	Text  string `json:"text"`
 }
 
-// agyLogEntries answers ?file=&level=&q=&limit=: level is the lowest
+// agyLogEntries answers ?file=&level=&q=&before=&limit=: level is the lowest
 // glog severity (I, W, E, F), empty for every line.
 func (h *Handler) agyLogEntries(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
-	q := agy.LogQuery{File: query.Get("file"), MinLevel: query.Get("level"), Contains: query.Get("q"), Limit: defaultAgyLogEntries}
+	q := agy.LogQuery{
+		File:     query.Get("file"),
+		MinLevel: query.Get("level"),
+		Contains: query.Get("q"),
+		Before:   query.Get("before"),
+		Limit:    defaultAgyLogEntries,
+	}
 	if raw := query.Get("limit"); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < 1 || n > maxAgyLogEntries {
@@ -238,8 +263,11 @@ func (h *Handler) agyLogEntries(w http.ResponseWriter, r *http.Request) {
 		}
 		q.Limit = n
 	}
-	result, err := h.control.AgyLogs(r.PathValue("account"), q)
+	result, err := h.control.AgyLogs(r.Context(), r.PathValue("account"), q)
 	if err != nil {
+		if r.Context().Err() != nil && errors.Is(err, context.Canceled) {
+			return
+		}
 		h.fail(w, "read agy logs", err)
 		return
 	}
@@ -247,7 +275,12 @@ func (h *Handler) agyLogEntries(w http.ResponseWriter, r *http.Request) {
 	for i, e := range result.Entries {
 		entries[i] = agyLogEntryView{File: e.File, Level: e.Level, Text: e.Text}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "matched": result.Matched, "partial": result.Partial})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries":     entries,
+		"matched":     result.Matched,
+		"partial":     result.Partial,
+		"next_before": result.NextBefore,
+	})
 }
 
 func (h *Handler) restartAccount(w http.ResponseWriter, r *http.Request) {

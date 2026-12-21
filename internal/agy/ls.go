@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -287,13 +288,31 @@ func (p *Proc) readLog(kind string, pid int) (string, error) {
 		return "", err
 	}
 	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		p.dropCachedLogPath(kind, pid, path)
+		path, err = p.newestLogPath(kind, pid)
+		if err != nil {
+			return "", err
+		}
+		raw, err = os.ReadFile(path)
+	}
 	if err != nil {
 		return "", err
 	}
-	return string(raw), nil
+	text := string(raw)
+	if kind == "acp-front" {
+		p.noteStartedWorkers(text)
+	}
+	return text, nil
 }
 
 func (p *Proc) newestLogPath(kind string, pid int) (string, error) {
+	if cached := p.cachedLogPath(kind, pid); cached != "" {
+		if _, err := os.Stat(cached); err == nil {
+			return cached, nil
+		}
+		p.dropCachedLogPath(kind, pid, cached)
+	}
 	pattern := filepath.Join(p.cfg.GeminiDir, "antigravity-cli", "log", fmt.Sprintf("%s-*-%d.log", kind, pid))
 	matches, err := filepath.Glob(pattern)
 	if err != nil {
@@ -302,5 +321,69 @@ func (p *Proc) newestLogPath(kind string, pid int) (string, error) {
 	if len(matches) == 0 {
 		return "", fmt.Errorf("no %s log for pid %d", kind, pid)
 	}
-	return matches[len(matches)-1], nil
+	newest := matches[len(matches)-1]
+	p.storeCachedLogPath(kind, pid, newest)
+	return newest, nil
+}
+
+func (p *Proc) cachedLogPath(kind string, pid int) string {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	switch kind {
+	case "acp-front":
+		if p.cmd != nil && p.cmd.Process != nil && pid == p.cmd.Process.Pid {
+			return p.frontLogPath
+		}
+	case "acp-worker":
+		return p.workerLogs[pid]
+	}
+	return ""
+}
+
+func (p *Proc) storeCachedLogPath(kind string, pid int, path string) {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	switch kind {
+	case "acp-front":
+		if p.cmd != nil && p.cmd.Process != nil && pid == p.cmd.Process.Pid {
+			p.frontLogPath = path
+		}
+	case "acp-worker":
+		if p.workerLogs == nil {
+			p.workerLogs = map[int]string{}
+		}
+		p.workerLogs[pid] = path
+	}
+}
+
+func (p *Proc) dropCachedLogPath(kind string, pid int, path string) {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	switch kind {
+	case "acp-front":
+		if p.frontLogPath == path {
+			p.frontLogPath = ""
+		}
+	case "acp-worker":
+		if p.workerLogs[pid] == path {
+			delete(p.workerLogs, pid)
+		}
+	}
+}
+
+// noteStartedWorkers invalidates cached worker log paths for any newly spawned
+// worker PIDs in case the OS recycled a previous worker's PID.
+func (p *Proc) noteStartedWorkers(front string) {
+	matches := startedWorker.FindAllStringSubmatch(front, -1)
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	if len(matches) <= p.knownWorkers {
+		return
+	}
+	for _, m := range matches[p.knownWorkers:] {
+		if pid, err := strconv.Atoi(m[2]); err == nil {
+			delete(p.workerLogs, pid)
+		}
+	}
+	p.knownWorkers = len(matches)
 }

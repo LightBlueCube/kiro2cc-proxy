@@ -36,13 +36,13 @@ func (s *Store) AddQuotaSamples(ctx context.Context, samples []QuotaSample) erro
 
 // LastQuotaSample returns the account's newest sample of bucket before at.
 func (s *Store) LastQuotaSample(ctx context.Context, account, bucket string, before time.Time) (QuotaSample, error) {
-	return scanQuotaSample(s.db.QueryRowContext(ctx, `SELECT account, at, bucket, grp, win, remaining, reset_at FROM quota_samples
+	return scanQuotaSample(s.ro.QueryRowContext(ctx, `SELECT account, at, bucket, grp, win, remaining, reset_at FROM quota_samples
 		WHERE account = ? AND bucket = ? AND at < ? ORDER BY at DESC LIMIT 1`, account, bucket, before.UnixMilli()))
 }
 
 // LatestQuotaSamples returns the account's newest stored sample for each bucket.
 func (s *Store) LatestQuotaSamples(ctx context.Context, account string) ([]QuotaSample, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT q.account, q.at, q.bucket, q.grp, q.win, q.remaining, q.reset_at
+	rows, err := s.ro.QueryContext(ctx, `SELECT q.account, q.at, q.bucket, q.grp, q.win, q.remaining, q.reset_at
 		FROM quota_samples q
 		JOIN (
 			SELECT bucket, MAX(at) AS max_at
@@ -69,7 +69,7 @@ func (s *Store) LatestQuotaSamples(ctx context.Context, account string) ([]Quota
 // BucketAccounts lists by bucket the configured accounts that have
 // samples of it.
 func (s *Store) BucketAccounts(ctx context.Context) (map[string][]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT bucket, account FROM quota_samples
+	rows, err := s.ro.QueryContext(ctx, `SELECT DISTINCT bucket, account FROM quota_samples
 		WHERE account IN (SELECT id FROM accounts) ORDER BY 1, 2`)
 	if err != nil {
 		return nil, err
@@ -89,7 +89,7 @@ func (s *Store) BucketAccounts(ctx context.Context) (map[string][]string, error)
 // QuotaCursor returns the sample the bucket's attribution has reached:
 // drops up to it are attributed (or known to be nobody's).
 func (s *Store) QuotaCursor(ctx context.Context, account, bucket string) (QuotaSample, error) {
-	return scanQuotaSample(s.db.QueryRowContext(ctx, `SELECT q.account, q.at, q.bucket, q.grp, q.win, q.remaining, q.reset_at
+	return scanQuotaSample(s.ro.QueryRowContext(ctx, `SELECT q.account, q.at, q.bucket, q.grp, q.win, q.remaining, q.reset_at
 		FROM quota_cursors c JOIN quota_samples q ON q.account = c.account AND q.bucket = c.bucket AND q.at = c.at
 		WHERE c.account = ? AND c.bucket = ?`, account, bucket))
 }

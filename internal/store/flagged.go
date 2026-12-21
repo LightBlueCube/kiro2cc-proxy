@@ -75,7 +75,7 @@ func (s *Store) ActiveFlaggedPrompts(ctx context.Context, now time.Time) ([]Flag
 }
 
 func (s *Store) queryFlagged(ctx context.Context, query string, args ...any) ([]FlaggedPrompt, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.ro.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +99,7 @@ func (s *Store) FlaggedPrompt(ctx context.Context, fingerprint string) (FlaggedP
 	var p FlaggedPrompt
 	var first, last, until int64
 	var request, response []byte
-	err := s.db.QueryRowContext(ctx, `SELECT fingerprint, text, first_at, last_at, flagged_until, pinned, hits,
+	err := s.ro.QueryRowContext(ctx, `SELECT fingerprint, text, first_at, last_at, flagged_until, pinned, hits,
 		key_hash, `+flaggedKeyNameExpr+`, account, `+flaggedAccountNameExpr+`, session, model, request, response
 		FROM flagged_prompts WHERE fingerprint = ?`, fingerprint).
 		Scan(&p.Fingerprint, &p.Text, &first, &last, &until, &p.Pinned, &p.Hits,

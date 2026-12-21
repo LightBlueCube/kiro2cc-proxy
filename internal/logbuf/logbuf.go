@@ -48,25 +48,108 @@ type Filter struct {
 }
 
 func (f Filter) Match(e Entry) bool {
-	if e.Level < f.MinLevel {
+	return f.compile().match(e)
+}
+
+type compiledFilter struct {
+	minLevel    slog.Level
+	component   string
+	account     string
+	needle      string
+	needleASCII bool
+	needleHasEq bool
+}
+
+func (f Filter) compile() compiledFilter {
+	cf := compiledFilter{
+		minLevel:  f.MinLevel,
+		component: f.Component,
+		account:   f.Account,
+	}
+	if f.Text != "" {
+		cf.needle = strings.ToLower(f.Text)
+		cf.needleASCII = isASCII(cf.needle)
+		cf.needleHasEq = strings.IndexByte(cf.needle, '=') >= 0
+	}
+	return cf
+}
+
+func (f compiledFilter) match(e Entry) bool {
+	if e.Level < f.minLevel {
 		return false
 	}
-	if f.Component != "" && e.Attr("component") != f.Component {
+	if f.component != "" && e.Attr("component") != f.component {
 		return false
 	}
-	if f.Account != "" && e.Attr("account") != f.Account {
+	if f.account != "" && e.Attr("account") != f.account {
 		return false
 	}
-	if f.Text == "" {
+	if f.needle == "" {
 		return true
 	}
-	text := strings.ToLower(f.Text)
-	if strings.Contains(strings.ToLower(e.Message), text) {
+	if containsFold(e.Message, f.needle, f.needleASCII) {
 		return true
 	}
-	return slices.ContainsFunc(e.Attrs, func(a Attr) bool {
-		return strings.Contains(strings.ToLower(a.Key+"="+a.Value), text)
-	})
+	for _, a := range e.Attrs {
+		if f.needleHasEq {
+			if containsFold(a.Key+"="+a.Value, f.needle, f.needleASCII) {
+				return true
+			}
+			continue
+		}
+		if containsFold(a.Key, f.needle, f.needleASCII) || containsFold(a.Value, f.needle, f.needleASCII) {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// containsFold reports whether s contains lowerNeedle (already lowercased).
+func containsFold(s, lowerNeedle string, asciiNeedle bool) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	if !asciiNeedle {
+		return strings.Contains(strings.ToLower(s), lowerNeedle)
+	}
+	first := lowerNeedle[0]
+	last := len(s) - n
+	for i := 0; i <= last; i++ {
+		if lowerASCII(s[i]) != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			if lowerASCII(s[i+j]) != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func lowerASCII(b byte) byte {
+	if 'A' <= b && b <= 'Z' {
+		return b | 0x20
+	}
+	return b
 }
 
 // Buffer is a ring of the newest entries plus live subscribers.
@@ -105,18 +188,40 @@ func (b *Buffer) add(e Entry) {
 // Since returns matching entries after seq, oldest first, at most limit
 // (the newest ones).
 func (b *Buffer) Since(seq int64, f Filter, limit int) []Entry {
+	return b.query(seq, 0, f, limit)
+}
+
+// Before returns matching entries older than beforeSeq (or the newest entries
+// when beforeSeq <= 0), oldest first, at most limit.
+func (b *Buffer) Before(beforeSeq int64, f Filter, limit int) []Entry {
+	return b.query(0, beforeSeq, f, limit)
+}
+
+func (b *Buffer) query(afterSeq, beforeSeq int64, f Filter, limit int) []Entry {
+	cf := f.compile()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	n := len(b.entries)
+	if n == 0 || limit <= 0 {
+		return nil
+	}
 	var out []Entry
-	for i := range b.entries {
-		e := b.entries[(b.start+i)%len(b.entries)]
-		if e.Seq > seq && f.Match(e) {
+	for step := range n {
+		e := b.entries[(b.start+n-1-step)%n]
+		if e.Seq <= afterSeq {
+			break
+		}
+		if beforeSeq > 0 && e.Seq >= beforeSeq {
+			continue
+		}
+		if cf.match(e) {
 			out = append(out, e)
+			if len(out) == limit {
+				break
+			}
 		}
 	}
-	if len(out) > limit {
-		out = out[len(out)-limit:]
-	}
+	slices.Reverse(out)
 	return out
 }
 

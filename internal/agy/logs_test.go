@@ -1,7 +1,9 @@
 package agy
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -94,5 +96,65 @@ func TestReadLogsReadsTheEndOfLongFiles(t *testing.T) {
 	}
 	if got.Entries[0].Text != strings.TrimSuffix(line, "\n") {
 		t.Fatalf("the read starts at a whole line: %q", got.Entries[0].Text)
+	}
+}
+
+func TestReadLogsPageCursorAcrossChunksFilesAndLiveAppend(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Now().Truncate(time.Second)
+
+	f1 := filepath.Join(dir, logDir, "acp-front-20261220_080000-999999991.log")
+	f2 := filepath.Join(dir, logDir, "acp-worker-20261220_080001-999999992.log")
+	f3 := filepath.Join(dir, logDir, "acp-worker-20261220_080002-999999993.log")
+
+	writeLog(t, f1, "preamble line\nI1220 08:00:00.100000 1 front.go:1] first\nW1220 08:00:00.200000 1 front.go:2] second\n", base.Add(-2*time.Minute))
+	// Make f2 exceed logChunkBytes (256 KiB) with multi-line entries crossing chunk boundaries.
+	var f2Buf strings.Builder
+	for i := 0; i < 600; i++ {
+		fmt.Fprintf(&f2Buf, "I1220 08:01:%02d.%06d 2 worker.go:%d] entry-%03d %s\n  detail-%03d\n",
+			i%60, i, i+1, i, strings.Repeat("p", 450), i)
+	}
+	writeLog(t, f2, f2Buf.String(), base.Add(-time.Minute))
+	f3Initial := "W1220 08:02:00.100000 3 worker.go:10] newer-1\nE1220 08:02:00.200000 3 worker.go:11] newer-2\nI1220 08:02:00.300000 3 worker.go:12] newer-3\n"
+	writeLog(t, f3, f3Initial, base)
+
+	listed, total, err := ListLogFiles(context.Background(), dir, 2)
+	if err != nil || total != 3 || len(listed) != 2 {
+		t.Fatalf("ListLogFiles(limit=2) = len %d, total %d, err %v", len(listed), total, err)
+	}
+
+	full, err := ReadLogs(dir, LogQuery{Limit: 10000})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var paged []LogEntry
+	cursor := ""
+	pageNum := 0
+	for {
+		res, err := ReadLogsPage(context.Background(), dir, LogQuery{Limit: 75, Before: cursor})
+		if err != nil {
+			t.Fatalf("page %d: %v", pageNum, err)
+		}
+		// Simulate a live append to the newest file after page 0 was loaded.
+		if pageNum == 0 {
+			writeLog(t, f3, f3Initial+"E1220 08:02:05.000000 3 worker.go:99] appended-later\n", base.Add(5*time.Second))
+		}
+		paged = append(slices.Clone(res.Entries), paged...)
+		pageNum++
+		if res.NextBefore == "" {
+			break
+		}
+		cursor = res.NextBefore
+		if pageNum > 20 {
+			t.Fatal("pagination did not terminate")
+		}
+	}
+	if !slices.Equal(paged, full.Entries) {
+		t.Fatalf("paged len = %d, want %d matching ReadLogs exactly", len(paged), len(full.Entries))
+	}
+
+	if _, err := ReadLogsPage(context.Background(), dir, LogQuery{Limit: 10, Before: "bad-cursor"}); !errors.Is(err, ErrLogCursor) {
+		t.Fatalf("bad cursor err = %v, want ErrLogCursor", err)
 	}
 }

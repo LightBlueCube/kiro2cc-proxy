@@ -3,6 +3,7 @@ package cloudcode
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"strconv"
 	"strings"
@@ -80,8 +81,11 @@ func (p *pendingCapture) finish(status int, response []byte, truncated bool) {
 	p.capture.Save(p.call)
 }
 
+var errCaptureLimit = errors.New("capture limit reached")
+
 // limitedBuffer keeps the first limit bytes written to it and reports whether
-// additional bytes were dropped.
+// additional bytes were dropped. Once truncated, Write returns errCaptureLimit
+// so a streaming gunzip reader stops decompressing further bytes.
 type limitedBuffer struct {
 	limit     int64
 	buf       bytes.Buffer
@@ -93,13 +97,18 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	switch {
 	case int64(len(p)) <= room:
 		l.buf.Write(p)
+		return len(p), nil
 	case room > 0:
 		l.buf.Write(p[:room])
 		l.truncated = true
+		return int(room), errCaptureLimit
 	default:
-		l.truncated = l.truncated || len(p) > 0
+		if len(p) > 0 {
+			l.truncated = true
+			return 0, errCaptureLimit
+		}
+		return 0, nil
 	}
-	return len(p), nil
 }
 
 // recordingBody passes a response body through to agy unchanged and keeps the

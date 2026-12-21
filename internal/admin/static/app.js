@@ -11,14 +11,14 @@ class APIError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
-async function api(method, path, body) {
+async function api(method, path, body, { signal } = {}) {
   const headers = { "Accept": "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (isUserPage) headers["Authorization"] = "Bearer " + userToken;
   else if (method !== "GET") headers["X-CSRF-Token"] = csrf;
   const base = isUserPage ? "/user/api/" : "/admin/api/";
   const resp = await fetch(base + path, {
-    method, headers, credentials: "same-origin",
+    method, headers, credentials: "same-origin", signal,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await resp.json().catch(() => ({}));
@@ -65,7 +65,7 @@ function toast(message, bad) {
 async function guarded(action, button) {
   if (button) button.disabled = true;
   try { return await action(); }
-  catch (err) { if (err.status !== 401) toast(err.message, true); }
+  catch (err) { if (err.name !== "AbortError" && err.status !== 401) toast(err.message, true); }
   finally { if (button) button.disabled = false; }
 }
 
@@ -1936,6 +1936,9 @@ views.accounts = container => {
 
 // ---- workers ---------------------------------------------------------
 
+const LOG_PAGE_SIZE = 200;
+const LOG_SCROLL_MARGIN = 160;
+
 // agyLogViewer reads an account's agy logs: its own card, which the
 // Workers page keeps across its refreshes.
 function agyLogViewer() {
@@ -1959,40 +1962,140 @@ function agyLogViewer() {
     info, box);
   const enc = () => encodeURIComponent(state.account);
 
+  let filesCtl = null;
+  let entriesCtl = null;
+  let entriesEpoch = 0;
+  let nextBefore = "";
+  let loadingOlder = false;
+  let shownCount = 0;
+  let totalMatched = 0;
+  const partialFiles = new Set();
+
+  function abortFiles() { if (filesCtl) { filesCtl.abort(); filesCtl = null; } }
+  function abortEntries() { if (entriesCtl) { entriesCtl.abort(); entriesCtl = null; } }
+
+  function buildEntryNodes(entries) {
+    const rows = [];
+    let file = "";
+    for (const e of entries) {
+      if (e.file !== file) {
+        const hdr = h("div", { class: "muted", "data-file-header": e.file }, `— ${e.file}`);
+        rows.push(hdr);
+        file = e.file;
+      }
+      rows.push(h("div", { class: e.level === "W" ? "WARN" : e.level === "E" || e.level === "F" ? "ERROR" : "" }, e.text));
+    }
+    return { rows, lastFile: file };
+  }
+
+  function updateInfo() {
+    const summary = nextBefore
+      ? t("workers.logs.shown_more", { shown: shownCount })
+      : t("workers.logs.matched", { count: totalMatched, shown: shownCount });
+    info.textContent = joined(summary,
+      partialFiles.size ? t("workers.logs.partial", { files: [...partialFiles].join(", ") }) : "");
+  }
+
+  function entryParams(before) {
+    const q = new URLSearchParams({ limit: String(LOG_PAGE_SIZE) });
+    for (const f of ["file", "level", "q"]) if (state[f]) q.set(f, state[f]);
+    if (before) q.set("before", before);
+    return q;
+  }
+
   async function loadFiles() {
-    const data = await api("GET", `workers/${enc()}/logs`);
+    abortFiles();
+    const ctl = new AbortController();
+    filesCtl = ctl;
+    const data = await api("GET", `workers/${enc()}/logs`, undefined, { signal: ctl.signal });
+    if (filesCtl !== ctl) return;
     if (!data.files.some(f => f.name === state.file)) state.file = "";
-    fileSelect.replaceChildren(h("option", { value: "" }, t("workers.logs.all_files")),
+    const total = data.total ?? data.files.length;
+    const allLabel = total > data.files.length
+      ? t("workers.logs.all_files_capped", { shown: fmt.int(data.files.length), total: fmt.int(total) })
+      : t("workers.logs.all_files");
+    fileSelect.replaceChildren(h("option", { value: "" }, allLabel),
       ...data.files.map(f => h("option", { value: f.name, selected: f.name === state.file, title: f.name },
         joined(lookup("agy_log_kind", f.kind) || f.kind || f.name, f.pid ? `pid ${f.pid}` : "", fmt.bytes(f.size), fmt.time(f.modified),
           f.running ? t("workers.logs.running") : ""))));
   }
 
-  async function loadEntries() {
-    const q = new URLSearchParams({ limit: "1000" });
-    for (const f of ["file", "level", "q"]) if (state[f]) q.set(f, state[f]);
-    const data = await api("GET", `workers/${enc()}/logs/entries?${q}`);
-    const rows = [];
-    let file = "";
-    for (const e of data.entries) {
-      if (e.file !== file) rows.push(h("div", { class: "muted" }, `— ${e.file}`));
-      file = e.file;
-      rows.push(h("div", { class: e.level === "W" ? "WARN" : e.level === "E" || e.level === "F" ? "ERROR" : "" }, e.text));
+  async function loadOlderEntries() {
+    if (!state.account || !nextBefore || loadingOlder || !entriesCtl) return;
+    const epoch = entriesEpoch;
+    const signal = entriesCtl.signal;
+    loadingOlder = true;
+    try {
+      const data = await api("GET", `workers/${enc()}/logs/entries?${entryParams(nextBefore)}`, undefined, { signal });
+      if (epoch !== entriesEpoch) return;
+      nextBefore = data.next_before || "";
+      for (const f of data.partial || []) partialFiles.add(f);
+      if (data.entries.length) {
+        const { rows, lastFile } = buildEntryNodes(data.entries);
+        const prevHeight = box.scrollHeight;
+        const prevTop = box.scrollTop;
+        const first = box.firstElementChild;
+        if (first && first.getAttribute("data-file-header") === lastFile) first.remove();
+        box.prepend(...rows);
+        box.scrollTop = prevTop + (box.scrollHeight - prevHeight);
+        shownCount += data.entries.length;
+      }
+      if (!nextBefore) {
+        totalMatched = shownCount + Math.max(0, (data.matched || 0) - data.entries.length);
+      }
+      updateInfo();
+    } finally {
+      if (epoch === entriesEpoch) loadingOlder = false;
     }
+    if (epoch === entriesEpoch && nextBefore && box.isConnected && box.scrollTop < LOG_SCROLL_MARGIN) {
+      guarded(loadOlderEntries);
+    }
+  }
+
+  async function loadEntries() {
+    if (!state.account) return;
+    const epoch = ++entriesEpoch;
+    abortEntries();
+    const ctl = new AbortController();
+    entriesCtl = ctl;
+    loadingOlder = false;
+    nextBefore = "";
+    shownCount = 0;
+    totalMatched = 0;
+    partialFiles.clear();
+
+    const data = await api("GET", `workers/${enc()}/logs/entries?${entryParams("")}`, undefined, { signal: ctl.signal });
+    if (epoch !== entriesEpoch) return;
+    nextBefore = data.next_before || "";
+    shownCount = data.entries.length;
+    totalMatched = data.matched || 0;
+    for (const f of data.partial || []) partialFiles.add(f);
+
+    const { rows } = buildEntryNodes(data.entries);
     box.replaceChildren(...rows);
     box.scrollTop = box.scrollHeight;
-    info.textContent = joined(t("workers.logs.matched", { count: data.matched, shown: data.entries.length }),
-      data.partial.length ? t("workers.logs.partial", { files: data.partial.join(", ") }) : "");
+    updateInfo();
+    if (nextBefore && box.isConnected && box.scrollTop < LOG_SCROLL_MARGIN) {
+      guarded(loadOlderEntries);
+    }
   }
+
+  box.addEventListener("scroll", () => {
+    if (box.scrollTop < LOG_SCROLL_MARGIN) guarded(loadOlderEntries);
+  });
 
   async function reload() {
     if (!state.account) return;
-    await loadFiles();
-    await loadEntries();
+    await Promise.all([loadFiles(), loadEntries()]);
   }
 
   return {
     card,
+    stop() {
+      entriesEpoch++;
+      abortFiles();
+      abortEntries();
+    },
     // setAccounts keeps the account list current; the first account is
     // shown until another is picked.
     setAccounts(accounts) {
@@ -2116,7 +2219,11 @@ views.workers = container => {
     logs.setAccounts(data.accounts);
     cards.replaceChildren(...(data.accounts.length ? data.accounts.map(a => card(a, data.now)) : [h("p", { class: "muted" }, t("workers.empty"))]));
   }
-  return polling(container, 3000, load);
+  const stopPolling = polling(container, 3000, load);
+  return () => {
+    stopPolling();
+    logs.stop();
+  };
 };
 
 // ---- calls -----------------------------------------------------------
@@ -2401,7 +2508,6 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
   };
 
   let earliestAt = 0;
-  let filterSeq = 0;
   const preserved = {};
 
   const makeSelect = (field, all) => h("select", {
@@ -2449,17 +2555,13 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
     h("label", {}, t("calls.chart"), h("select", { onchange: e => { state.metric = e.target.value; renderChart({ preserveScroll: true }); } },
       metrics.map(([v, label]) => h("option", { value: v, selected: v === state.metric }, label)))),
     h("span", { class: "grow" }),
-    h("button", { onclick: e => guarded(async () => { if (onRefresh) await onRefresh(); await reloadWithFilters(); }, e.target) }, t("common.refresh")));
+    h("button", { onclick: e => guarded(async () => { await Promise.all([onRefresh ? onRefresh() : null, reloadWithFilters()]); }, e.target) }, t("common.refresh")));
 
-  async function refreshFilters(sinceMs = Math.floor(since())) {
-    const seq = ++filterSeq;
-    const values = await api("GET", "usage/filters?" + new URLSearchParams({ since: String(sinceMs) }));
-    if (seq !== filterSeq) return false;
+  function applyFilterValues(values) {
     earliestAt = values.earliest_at || 0;
     if (keySelect) setOptions(keySelect, "key", values.key.map(k => [k.hash, keyText(k.name, k.hash)]), t("calls.all_keys"));
     setOptions(modelSelect, "model", values.model.map(v => [v, v]), t("calls.all_models"));
     setOptions(accountSelect, "account", values.account.map(a => [a.id, a.name]), t("calls.all_accounts"));
-    return true;
   }
 
   const stat = (label, value, hint) => h("div", { title: hint || "" }, h("div", { class: "muted" }, label), h("div", { style: "font-size:18px;font-weight:600" }, value));
@@ -2680,13 +2782,15 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
   });
 
   let lastObservedWidth = 0;
+  let resizeObserver = null;
   if (typeof ResizeObserver !== "undefined") {
-    new ResizeObserver(() => {
+    resizeObserver = new ResizeObserver(() => {
       const w = Math.floor(chartScroll.clientWidth);
       if (!w || w === lastObservedWidth || !activeChart) return;
       lastObservedWidth = w;
       renderChart({ preserveScroll: true });
-    }).observe(chartScroll);
+    });
+    resizeObserver.observe(chartScroll);
   }
 
   async function setGranularity(next) {
@@ -2844,7 +2948,36 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
 
   let rows = [];
   let hasMoreRows = false;
+  let loadingMoreRows = false;
+  let tableHasUpstream = false;
+  let requestsTbody = null;
+  let currentColCount = 0;
   const expandedSerial = new Set();
+
+  const moreButton = h("button", {
+    style: "margin-top:8px",
+    hidden: true,
+    onclick: e => guarded(() => loadRows(true), e.target),
+  }, t("calls.load_more"));
+
+  let moreObserver = null;
+  if (typeof IntersectionObserver !== "undefined") {
+    moreObserver = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting) && hasMoreRows && !loadingMoreRows) {
+        guarded(() => loadRows(true));
+      }
+    }, { rootMargin: "320px" });
+  }
+
+  function syncMoreTrigger() {
+    moreButton.hidden = !hasMoreRows;
+    moreButton.disabled = loadingMoreRows;
+    if (!moreObserver) return;
+    moreObserver.unobserve(moreButton);
+    if (hasMoreRows && !loadingMoreRows && moreButton.isConnected) {
+      moreObserver.observe(moreButton);
+    }
+  }
 
   function serialExpansion(r, colCount) {
     const children = r.serial;
@@ -2862,9 +2995,8 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
               h("td", { class: "serial-spacer" })))))));
   }
 
-  function renderRows() {
-    const anyUpstream = rows.some(r => r.upstream > 0);
-    list.replaceChildren(h("div", {}, h("h2", {}, t("calls.requests")), table([
+  function requestColumns(anyUpstream) {
+    return [
       { title: t("common.time"), cell: timeCell },
       { title: t("calls.who"), cell: whoCell },
       { title: t("calls.model_mode"), cell: modelCell },
@@ -2878,10 +3010,20 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
               class: "link serial-toggle",
               "aria-expanded": String(open),
               title: t("calls.serial.fold.hint"),
-              onclick: () => {
-                if (open) expandedSerial.delete(r.id);
-                else expandedSerial.add(r.id);
-                renderRows();
+              onclick: e => {
+                const nowOpen = !expandedSerial.has(r.id);
+                if (nowOpen) expandedSerial.add(r.id);
+                else expandedSerial.delete(r.id);
+                const btn = e.currentTarget;
+                btn.setAttribute("aria-expanded", String(nowOpen));
+                if (btn.firstChild) btn.firstChild.nodeValue = `${nowOpen ? "▾" : "▸"} `;
+                const tr = btn.closest("tr");
+                const next = tr ? tr.nextElementSibling : null;
+                if (next && next.classList.contains("serial-expand")) next.remove();
+                if (nowOpen && tr) {
+                  const exp = serialExpansion(r, currentColCount);
+                  if (exp) tr.after(exp);
+                }
               },
             }, `${open ? "▾" : "▸"} `, t("calls.serial.fold", { count })));
         } },
@@ -2891,56 +3033,118 @@ function usagePanel(container, { userMode = false, onRefresh = null } = {}) {
       // Only while some request has captured calls; the column is empty otherwise.
       ...(anyUpstream ? [{ title: t("upstream.column"), cell: r => r.upstream > 0
         ? h("a", { href: "#upstream/" + r.id }, t("upstream.open", { count: r.upstream })) : null }] : []),
-    ], rows, null, serialExpansion),
-    hasMoreRows ? h("button", { style: "margin-top:8px", onclick: e => guarded(() => loadRows(true), e.target) }, t("calls.load_more")) : null,
-    h("p", { class: "muted" }, t("calls.requests.note"))));
+    ];
+  }
+
+  function buildRequestRowNodes(columns, batch) {
+    const cellClass = c => [c.num && "num", c.fit && "fit", c.actions && "actions-cell", c.cls].filter(Boolean).join(" ");
+    const nodes = [];
+    for (const row of batch) {
+      nodes.push(h("tr", {}, columns.map(c => h("td", { class: cellClass(c) }, c.cell(row)))));
+      const exp = serialExpansion(row, columns.length);
+      if (exp) nodes.push(exp);
+    }
+    return nodes;
+  }
+
+  function renderRows() {
+    tableHasUpstream = rows.some(r => r.upstream > 0);
+    const cols = requestColumns(tableHasUpstream);
+    currentColCount = cols.length;
+    const tbl = table(cols, rows, null, serialExpansion);
+    requestsTbody = rows.length ? tbl.querySelector("tbody") : null;
+    list.replaceChildren(h("div", {},
+      h("h2", {}, t("calls.requests")),
+      tbl,
+      moreButton,
+      h("p", { class: "muted" }, t("calls.requests.note"))));
+    syncMoreTrigger();
   }
 
   async function loadRows(more) {
+    if (more && (!hasMoreRows || loadingMoreRows)) return;
+    const seq = reloadSeq;
+    const rangeFrom = chartWindow.rangeFrom || Math.floor(since());
     const before = more && rows.length ? { before: String(rows[rows.length - 1].id) } : {};
-    const page = await api("GET", "requests?" + query({ limit: "100", ...before }));
-    rows = more ? rows.concat(page) : page;
-    hasMoreRows = page.length === 100;
-    renderRows();
+    if (more) {
+      loadingMoreRows = true;
+      syncMoreTrigger();
+    }
+    try {
+      const page = await api("GET", "requests?" + query({ limit: "100", ...before }, rangeFrom));
+      if (seq !== reloadSeq) return;
+      const wasEmpty = rows.length === 0;
+      rows = more ? rows.concat(page) : page;
+      hasMoreRows = page.length === 100;
+      const nextHasUpstream = tableHasUpstream || page.some(r => r.upstream > 0);
+      if (!more || wasEmpty || !requestsTbody || nextHasUpstream !== tableHasUpstream) {
+        renderRows();
+      } else if (page.length) {
+        const cols = requestColumns(tableHasUpstream);
+        requestsTbody.append(...buildRequestRowNodes(cols, page));
+      }
+    } finally {
+      if (seq === reloadSeq) {
+        loadingMoreRows = false;
+        syncMoreTrigger();
+      }
+    }
   }
 
-  async function reload(rangeFrom = Math.floor(since())) {
+  async function reload(rangeFrom = Math.floor(since()), withFilters = false) {
     const seq = ++reloadSeq;
     granularitySeq++;
+    loadingMoreRows = false;
     const tzMin = -new Date().getTimezoneOffset();
     const tz = String(tzMin);
     const granularity = state.granularity;
     const by = granularity === "hour" ? "hour_key" : "day_key";
-    const chartFrom = initialChartFrom(rangeFrom, tzMin, granularity);
+    const extra = preloadDays[granularity][state.range] * MS_DAY;
+    const queryChartFrom = withFilters
+      ? (extra > 0 ? alignBucketMs(rangeFrom - extra, tzMin, granularity) : rangeFrom)
+      : initialChartFrom(rangeFrom, tzMin, granularity);
     const snapshotFilters = { key: state.key, model: state.model, account: state.account };
-    const [keySums, bucketSums, quotaReport] = await Promise.all([
+
+    const [filterValues, keySums, bucketSums, quotaReport, firstPage] = await Promise.all([
+      withFilters ? api("GET", "usage/filters?" + new URLSearchParams({ since: String(rangeFrom) })) : Promise.resolve(null),
       api("GET", "usage?" + query({ by: "key", tz }, rangeFrom)),
-      api("GET", "usage?" + query({ by, tz }, chartFrom)),
+      api("GET", "usage?" + query({ by, tz }, queryChartFrom)),
       api("GET", "usage/quota?" + query({}, rangeFrom)),
+      api("GET", "requests?" + query({ limit: "100" }, rangeFrom)),
     ]);
     if (seq !== reloadSeq) return;
+    if (filterValues !== null) applyFilterValues(filterValues);
+
+    const chartFrom = initialChartFrom(rangeFrom, tzMin, granularity);
     chartWindow = { rangeFrom, to: Date.now(), tzMin, filters: snapshotFilters };
     keyOrder = [];
     seriesCache = { day: null, hour: null, [granularity]: { from: chartFrom, rows: bucketSums, loading: false } };
     quota = quotaReport;
+    expandedSerial.clear();
+    rows = firstPage;
+    hasMoreRows = firstPage.length === 100;
+
     renderTotals(keySums);
     renderChart();
     renderByKey(keySums);
-    await loadRows(false);
+    renderRows();
   }
 
-  async function reloadWithFilters() {
-    const rangeFrom = Math.floor(since());
-    if (!await refreshFilters(rangeFrom)) return;
-    await reload(rangeFrom);
+  function reloadWithFilters() {
+    return reload(Math.floor(since()), true);
   }
 
   guarded(reloadWithFilters);
+  return () => {
+    reloadSeq++;
+    if (resizeObserver) resizeObserver.disconnect();
+    if (moreObserver) moreObserver.disconnect();
+  };
 }
 
 views.calls = container => {
   container.append(h("h1", {}, t("calls.title")));
-  usagePanel(container);
+  return usagePanel(container);
 };
 
 // ---- upstream calls --------------------------------------------------
@@ -2950,6 +3154,7 @@ const BLOCK_KINDS = ["meta", "system", "tools", "user", "model", "thought", "sig
 // Kinds that start folded: long, and mostly the same in every call of a session.
 const FOLDED_KINDS = ["meta", "system", "tools", "signature"];
 const PREVIEW_CHARS = 100;
+const PREVIEW_SCAN_CHARS = 512;
 
 const blockKindLabels = () => ({
   meta: t("upstream.kind.meta"), system: t("upstream.kind.system"), tools: t("upstream.kind.tools"), user: t("upstream.kind.user"),
@@ -2958,13 +3163,27 @@ const blockKindLabels = () => ({
 });
 
 const prettyJSON = value => JSON.stringify(value, null, 2);
-const preview = text => text.replace(/\s+/g, " ").trim().slice(0, PREVIEW_CHARS);
+const preview = text => text.slice(0, PREVIEW_SCAN_CHARS).replace(/\s+/g, " ").trim().slice(0, PREVIEW_CHARS);
 
 // block is a foldable piece of the conversation; the toolbar folds blocks by kind.
-function block(kind, title, previewText, content) {
-  return h("details", { class: "blk blk-" + kind, "data-kind": kind, open: !FOLDED_KINDS.includes(kind) },
-    h("summary", {}, h("span", { class: "blk-title" }, title), previewText ? h("span", { class: "muted" }, " " + previewText) : null),
-    h("pre", { class: "blk-text" }, content));
+// Folded blocks defer stringification and <pre> DOM construction until opened.
+function block(kind, title, previewText, content, { startOpen = !FOLDED_KINDS.includes(kind) } = {}) {
+  const node = h("details", { class: "blk blk-" + kind, "data-kind": kind, open: startOpen },
+    h("summary", {}, h("span", { class: "blk-title" }, title), previewText ? h("span", { class: "muted" }, " " + previewText) : null));
+  let materialized = false;
+  const materialize = () => {
+    if (materialized) return;
+    materialized = true;
+    const text = typeof content === "function" ? content() : content;
+    node.append(h("pre", { class: "blk-text" }, text));
+  };
+  node._materialize = materialize;
+  if (startOpen) {
+    materialize();
+  } else {
+    node.addEventListener("toggle", () => { if (node.open) materialize(); });
+  }
+  return node;
 }
 
 // contentBlock shows what a part holds: text, a thought, a tool call or
@@ -2974,13 +3193,13 @@ function contentBlock(role, part, labels) {
     const kind = part.thought === true ? "thought" : role === "user" ? "user" : "model";
     return block(kind, labels[kind], preview(part.text), part.text);
   }
-  if (part.functionCall) return block("call", `${labels.call}: ${part.functionCall.name}`, "", prettyJSON(part.functionCall));
-  if (part.functionResponse) return block("result", `${labels.result}: ${part.functionResponse.name}`, "", prettyJSON(part.functionResponse));
+  if (part.functionCall) return block("call", `${labels.call}: ${part.functionCall.name}`, "", () => prettyJSON(part.functionCall));
+  if (part.functionResponse) return block("result", `${labels.result}: ${part.functionResponse.name}`, "", () => prettyJSON(part.functionResponse));
   if (part.inlineData) {
     const { data, ...rest } = part.inlineData;
-    return block("other", labels.other, t("upstream.inline_data", { type: rest.mimeType || "?", size: fmt.bytes(data ? data.length : 0) }), prettyJSON(rest));
+    return block("other", labels.other, t("upstream.inline_data", { type: rest.mimeType || "?", size: fmt.bytes(data ? data.length : 0) }), () => prettyJSON(rest));
   }
-  return block("other", labels.other, "", prettyJSON(part));
+  return block("other", labels.other, "", () => prettyJSON(part));
 }
 
 // partBlocks lays out one part of a message: its content, then the thought
@@ -2997,17 +3216,17 @@ function partBlocks(role, part, labels) {
 
 function toolBlocks(tools, labels) {
   return tools.flatMap(tool => (tool.functionDeclarations || [null]).map(decl => decl
-    ? block("tools", decl.name, preview(decl.description || ""), prettyJSON(decl))
-    : block("tools", labels.tools, "", prettyJSON(tool))));
+    ? block("tools", decl.name, preview(decl.description || ""), () => prettyJSON(decl))
+    : block("tools", labels.tools, "", () => prettyJSON(tool))));
 }
 
 // requestBlocks lays out the call's request as agy sent it.
 function requestBlocks(body, labels) {
   const { request = {}, ...envelope } = body;
   const { contents = [], tools = [], systemInstruction, ...settings } = request;
-  const blocks = [block("meta", labels.meta, "", prettyJSON({ ...envelope, request: settings }))];
+  const blocks = [block("meta", labels.meta, "", () => prettyJSON({ ...envelope, request: settings }))];
   for (const part of (systemInstruction && systemInstruction.parts) || []) {
-    blocks.push(block("system", labels.system, preview(part.text || ""), part.text || prettyJSON(part)));
+    blocks.push(block("system", labels.system, preview(part.text || ""), () => part.text || prettyJSON(part)));
   }
   blocks.push(...toolBlocks(tools, labels));
   for (const message of contents) {
@@ -3021,7 +3240,7 @@ function responseBlocks(response, truncated, labels) {
   const meta = {};
   if (response.finish_reason) meta.finishReason = response.finish_reason;
   if (response.usage) meta.usageMetadata = response.usage;
-  if (Object.keys(meta).length) blocks.push(block("meta", t("upstream.response_meta"), "", prettyJSON(meta)));
+  if (Object.keys(meta).length) blocks.push(block("meta", t("upstream.response_meta"), "", () => prettyJSON(meta)));
   if (response.text) blocks.push(block("other", labels.other, preview(response.text), response.text));
   const notices = [];
   if (truncated) notices.push(h("p", { class: "bad" }, t("upstream.truncated")));
@@ -3032,14 +3251,24 @@ function responseBlocks(response, truncated, labels) {
 // foldToolbar has, for each kind present in root, buttons that fold or
 // unfold all its blocks, and the same for all blocks.
 function foldToolbar(root, labels) {
-  const setOpen = (selector, open) => { for (const d of root.querySelectorAll(selector)) d.open = open; };
+  const setOpen = (selector, open) => {
+    for (const d of root.querySelectorAll(selector)) {
+      if (open && d._materialize) d._materialize();
+      d.open = open;
+    }
+  };
   const buttons = (label, selector, count) => h("span", { class: "fold-group" },
     label + (count === undefined ? "" : ` (${count})`),
     h("button", { type: "button", onclick: () => setOpen(selector, false) }, t("upstream.collapse")),
     h("button", { type: "button", onclick: () => setOpen(selector, true) }, t("upstream.expand")));
-  const kinds = BLOCK_KINDS.filter(kind => root.querySelector(`details[data-kind="${kind}"]`));
+  const counts = new Map();
+  for (const child of root.children) {
+    const kind = child.getAttribute && child.getAttribute("data-kind");
+    if (kind) counts.set(kind, (counts.get(kind) || 0) + 1);
+  }
+  const kinds = BLOCK_KINDS.filter(kind => counts.has(kind));
   return h("div", { class: "fold-bar" }, buttons(t("upstream.all"), "details.blk"),
-    kinds.map(kind => buttons(labels[kind], `details[data-kind="${kind}"]`, root.querySelectorAll(`details[data-kind="${kind}"]`).length)));
+    kinds.map(kind => buttons(labels[kind], `details[data-kind="${kind}"]`, counts.get(kind))));
 }
 
 function renderCapturedCall(detail, call) {
@@ -3057,12 +3286,18 @@ views.upstream = (container, requestId) => {
   const detail = h("div", {});
   container.append(h("h1", {}, t("upstream.title")), h("p", {}, h("a", { href: "#calls" }, t("upstream.back"))), info, detail);
 
+  let callCtl = new AbortController();
   async function showCall(id) {
-    renderCapturedCall(detail, await api("GET", "upstream-calls/" + id));
+    if (callCtl) callCtl.abort();
+    const ctl = new AbortController();
+    callCtl = ctl;
+    const call = await api("GET", "upstream-calls/" + id, undefined, { signal: ctl.signal });
+    if (callCtl !== ctl) return;
+    renderCapturedCall(detail, call);
   }
 
   guarded(async () => {
-    const calls = await api("GET", `requests/${encodeURIComponent(requestId)}/upstream`);
+    const calls = await api("GET", `requests/${encodeURIComponent(requestId)}/upstream`, undefined, { signal: callCtl.signal });
     if (!calls.length) {
       info.replaceChildren(h("p", { class: "muted" }, t("upstream.none")));
       return;
@@ -3076,6 +3311,8 @@ views.upstream = (container, requestId) => {
         h("div", {}, h("div", { class: "muted" }, t("upstream.sessions")), sessions.map(s => h("div", { class: "mono" }, s)))));
     await showCall(select.value);
   });
+
+  return () => { if (callCtl) callCtl.abort(); };
 };
 
 views.flagged = (container, rawFingerprint) => {
@@ -3084,8 +3321,9 @@ views.flagged = (container, rawFingerprint) => {
   const detail = h("div", {});
   container.append(h("h1", {}, t("flagged.title")), h("p", {}, h("a", { href: "#settings/flagged" }, t("flagged.back"))), info, detail);
 
+  const ctl = new AbortController();
   async function loadInfo() {
-    const p = await api("GET", "flagged-prompts/" + encodeURIComponent(fingerprint));
+    const p = await api("GET", "flagged-prompts/" + encodeURIComponent(fingerprint), undefined, { signal: ctl.signal });
     info.replaceChildren(flaggedTable([p], loadInfo, {
       detailMode: true,
       onDeleted: () => { location.hash = "#settings/flagged"; },
@@ -3100,11 +3338,12 @@ views.flagged = (container, rawFingerprint) => {
       return;
     }
     const labels = blockKindLabels();
-    const sys = block("system", labels.system, preview(p.text || ""), p.text || "");
-    sys.open = true;
+    const sys = block("system", labels.system, preview(p.text || ""), p.text || "", { startOpen: true });
     const content = h("div", { class: "blk-list" }, h("p", { class: "muted" }, t("flagged.legacy_only")), sys);
     detail.replaceChildren(foldToolbar(content, labels), content);
   });
+
+  return () => ctl.abort();
 };
 
 views.user = (container, initialData) => {
@@ -3116,7 +3355,7 @@ views.user = (container, initialData) => {
   }
 
   renderKey(initialData);
-  usagePanel(container, { userMode: true, onRefresh: async () => renderKey(await api("GET", "key")) });
+  return usagePanel(container, { userMode: true, onRefresh: async () => renderKey(await api("GET", "key")) });
 };
 
 // ---- logs ------------------------------------------------------------
@@ -3128,7 +3367,11 @@ views.logs = container => {
   const box = h("div", { class: "logs" });
   const count = h("span", { class: "muted" });
   let source = null;
+  let abortCtl = null;
+  let epoch = 0;
   let lines = 0;
+  let hasOlder = false;
+  let loadingOlder = false;
 
   const filterInput = (field, placeholder) => h("input", { placeholder, value: state[field],
     onchange: e => { state[field] = e.target.value.trim(); restart(); } });
@@ -3146,7 +3389,7 @@ views.logs = container => {
       h("label", {}, t("common.account"), filterInput("account", t("logs.any"))),
       h("label", { class: "grow" }, t("logs.search"), filterInput("q", t("logs.search.placeholder"))),
       h("label", { style: "flex-direction:row;align-items:center" }, live, t("logs.follow")),
-      h("button", { onclick: () => { box.replaceChildren(); lines = 0; count.textContent = ""; } }, t("logs.clear")),
+      h("button", { onclick: () => { box.replaceChildren(); lines = 0; hasOlder = false; count.textContent = ""; } }, t("logs.clear")),
       count),
     box);
 
@@ -3156,28 +3399,95 @@ views.logs = container => {
     return q;
   };
 
+  function formatEntry(e) {
+    const fields = e.attrs.filter(a => a.key !== "component").map(a => `${a.key}=${/\s/.test(a.value) ? JSON.stringify(a.value) : a.value}`).join(" ");
+    const node = h("div", { class: e.level }, `${fmt.clock(e.time)} ${e.level.padEnd(5)} ${e.attrs.find(a => a.key === "component")?.value || "-"} ${e.message} ${fields}`);
+    node._seq = e.seq;
+    return node;
+  }
+
   function append(entries) {
-    const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
-    for (const e of entries) {
-      const fields = e.attrs.filter(a => a.key !== "component").map(a => `${a.key}=${/\s/.test(a.value) ? JSON.stringify(a.value) : a.value}`).join(" ");
-      box.append(h("div", { class: e.level }, `${fmt.clock(e.time)} ${e.level.padEnd(5)} ${e.attrs.find(a => a.key === "component")?.value || "-"} ${e.message} ${fields}`));
-      lines++;
+    if (!entries.length) {
+      count.textContent = t("logs.lines", { count: lines });
+      return;
     }
-    while (lines > MAX_LOG_LINES) { box.firstChild.remove(); lines--; }
+    const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 20;
+    const nodes = entries.map(formatEntry);
+    box.append(...nodes);
+    lines += nodes.length;
+    if (atBottom && lines > MAX_LOG_LINES) {
+      while (lines > MAX_LOG_LINES) {
+        box.firstChild.remove();
+        lines--;
+      }
+      hasOlder = true;
+    }
     count.textContent = t("logs.lines", { count: lines });
     if (atBottom) box.scrollTop = box.scrollHeight;
   }
 
-  function stop() { if (source) { source.close(); source = null; } }
+  async function loadOlder() {
+    const topSeq = box.firstChild && box.firstChild._seq;
+    if (!hasOlder || loadingOlder || !topSeq || !abortCtl) return;
+    const myEpoch = epoch;
+    const signal = abortCtl.signal;
+    loadingOlder = true;
+    try {
+      const q = params();
+      q.set("before", String(topSeq));
+      q.set("limit", String(LOG_PAGE_SIZE));
+      const older = await api("GET", "logs?" + q.toString(), undefined, { signal });
+      if (myEpoch !== epoch) return;
+      hasOlder = older.length === LOG_PAGE_SIZE;
+      if (older.length) {
+        const prevHeight = box.scrollHeight;
+        const prevTop = box.scrollTop;
+        const nodes = older.map(formatEntry);
+        box.prepend(...nodes);
+        lines += nodes.length;
+        box.scrollTop = prevTop + (box.scrollHeight - prevHeight);
+        count.textContent = t("logs.lines", { count: lines });
+      }
+    } finally {
+      if (myEpoch === epoch) loadingOlder = false;
+    }
+    if (myEpoch === epoch && hasOlder && box.isConnected && box.scrollTop < LOG_SCROLL_MARGIN) {
+      guarded(loadOlder);
+    }
+  }
+
+  box.addEventListener("scroll", () => {
+    if (box.scrollTop < LOG_SCROLL_MARGIN) guarded(loadOlder);
+  });
+
+  function stop() {
+    epoch++;
+    if (abortCtl) { abortCtl.abort(); abortCtl = null; }
+    if (source) { source.close(); source = null; }
+  }
 
   async function restart() {
     stop();
+    const myEpoch = epoch;
+    const ctl = new AbortController();
+    abortCtl = ctl;
     box.replaceChildren();
     lines = 0;
+    hasOlder = false;
+    loadingOlder = false;
     await guarded(async () => {
-      append(await api("GET", "logs?" + params().toString() + "&limit=1000"));
+      const q = params();
+      q.set("limit", String(LOG_PAGE_SIZE));
+      const initial = await api("GET", "logs?" + q.toString(), undefined, { signal: ctl.signal });
+      if (myEpoch !== epoch) return;
+      hasOlder = initial.length === LOG_PAGE_SIZE;
+      append(initial);
       box.scrollTop = box.scrollHeight;
     });
+    if (myEpoch !== epoch) return;
+    if (hasOlder && box.isConnected && box.scrollTop < LOG_SCROLL_MARGIN) {
+      guarded(loadOlder);
+    }
     if (!state.live) return;
     // EventSource sends the session cookie; GET needs no CSRF token.
     source = new EventSource("/admin/api/logs/stream?" + params().toString());

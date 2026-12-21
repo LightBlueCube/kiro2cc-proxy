@@ -105,6 +105,7 @@ var migrations = []string{
 		reset_at  INTEGER NOT NULL DEFAULT 0,
 		PRIMARY KEY (account, bucket, at)
 	);
+	CREATE INDEX quota_samples_at ON quota_samples (at);
 	CREATE TABLE quota_cursors (
 		account TEXT NOT NULL,
 		bucket  TEXT NOT NULL,
@@ -151,6 +152,7 @@ var migrations = []string{
 	CREATE INDEX requests_parent ON requests (parent_id) WHERE parent_id != 0;
 	CREATE INDEX requests_call_token ON requests (call_token) WHERE call_token != '';
 	CREATE INDEX requests_pending_parent ON requests (parent_token) WHERE parent_token != '' AND parent_id = 0;
+	CREATE INDEX requests_unsettled ON requests (account, quota_group, at) WHERE quota_used IS NULL AND quota_skip = '';
 	CREATE TABLE key_usage (
 		key_hash TEXT NOT NULL,
 		grp      TEXT NOT NULL,
@@ -207,9 +209,11 @@ var migrations = []string{
 		response_bytes     INTEGER NOT NULL DEFAULT 0,
 		response_truncated INTEGER NOT NULL DEFAULT 0
 	);
-	CREATE INDEX upstream_calls_token ON upstream_calls (call_token);
+	CREATE INDEX upstream_calls_token_at ON upstream_calls (call_token, at);
 	CREATE INDEX upstream_calls_at ON upstream_calls (at);`,
 }
+
+const maxReadConns = 4
 
 // ErrNotFound means the named row does not exist.
 var ErrNotFound = errors.New("not found")
@@ -219,6 +223,7 @@ var ErrExists = errors.New("already exists")
 
 type Store struct {
 	db *sql.DB
+	ro *sql.DB
 }
 
 // Open opens (creating if needed) the database and migrates its schema.
@@ -229,17 +234,31 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	// One connection serializes writers; the load is a few writes per request.
+	// One connection serializes writers; read-only queries run concurrently on ro.
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
+	ro, err := sql.Open("sqlite", dsn+"&_pragma=query_only(1)")
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	ro.SetMaxOpenConns(maxReadConns)
+	ro.SetMaxIdleConns(maxReadConns)
+	s.ro = ro
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	var roErr error
+	if s.ro != nil {
+		roErr = s.ro.Close()
+	}
+	return errors.Join(roErr, s.db.Close())
+}
 
 type legacyAccount struct {
 	id, name, env, proxy, models string
@@ -392,6 +411,9 @@ func (s *Store) migrate() error {
 		}
 	}
 	if err := dropLegacyArgonPool(tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP INDEX IF EXISTS upstream_calls_token`); err != nil {
 		return err
 	}
 	if len(reqCols) > 0 && !reqCols["parent_id"] {
@@ -576,7 +598,7 @@ func isTableConstraint(word string) bool {
 // Setting decodes the named setting into v; it reports false when unset.
 func (s *Store) Setting(ctx context.Context, name string, v any) (bool, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE name = ?`, name).Scan(&raw)
+	err := s.ro.QueryRowContext(ctx, `SELECT value FROM settings WHERE name = ?`, name).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

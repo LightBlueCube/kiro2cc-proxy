@@ -5,7 +5,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -49,8 +48,48 @@ func ensureDefaultProject(geminiDir string) error {
 	return writePrivate(path, []byte(defaultProjectJSON))
 }
 
-// logName is a process log, acp-<kind>-<YYYYMMDD_HHMMSS>-<pid>.log.
-var logName = regexp.MustCompile(`^acp-[a-z]+-\d{8}_\d{6}-(\d+)\.log$`)
+// parseProcessLogName parses acp-<kind>-<YYYYMMDD_HHMMSS>-<pid>.log without regexes.
+func parseProcessLogName(name string) (kind string, pid int, ok bool) {
+	const tsPartLen = len("20060102_150405-")
+	rest, hasPrefix := strings.CutPrefix(name, "acp-")
+	if !hasPrefix {
+		return "", 0, false
+	}
+	rest, hasSuffix := strings.CutSuffix(rest, ".log")
+	if !hasSuffix {
+		return "", 0, false
+	}
+	kind, rest, found := strings.Cut(rest, "-")
+	if !found || kind == "" || len(rest) <= tsPartLen {
+		return "", 0, false
+	}
+	for i := 0; i < len(kind); i++ {
+		if kind[i] < 'a' || kind[i] > 'z' {
+			return "", 0, false
+		}
+	}
+	if rest[8] != '_' || rest[15] != '-' || !allDigits(rest[:8]) || !allDigits(rest[9:15]) {
+		return "", 0, false
+	}
+	pidStr := rest[tsPartLen:]
+	if !allDigits(pidStr) {
+		return "", 0, false
+	}
+	pid, err := strconv.Atoi(pidStr)
+	return kind, pid, err == nil
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
 
 // Conversations lists the sessions stored below geminiDir with the last
 // change of each.
@@ -133,14 +172,14 @@ func PruneLogs(geminiDir string, cutoff time.Time) (int, error) {
 // relay reads the logs of running agy processes to find their language
 // servers and workers.
 func ofRunningProcess(name string) bool {
-	m := logName.FindStringSubmatch(name)
-	if m == nil {
+	_, pid, ok := parseProcessLogName(name)
+	return ok && isProcessAlive(pid)
+}
+
+func isProcessAlive(pid int) bool {
+	if pid <= 0 {
 		return false
 	}
-	pid, err := strconv.Atoi(m[1])
-	if err != nil {
-		return false
-	}
-	err = syscall.Kill(pid, 0)
+	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
 }

@@ -80,7 +80,7 @@ func (s *Store) AddUpstreamCall(ctx context.Context, c UpstreamCall) error {
 // UpstreamCalls lists the kept calls captured for the request with the
 // id, oldest first, without their bodies.
 func (s *Store) UpstreamCalls(ctx context.Context, requestID int64) ([]UpstreamCallInfo, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, at, account, `+upstreamAccountNameExpr+`, session, seq, model, status, request_bytes, response_bytes, response_truncated
+	rows, err := s.ro.QueryContext(ctx, `SELECT id, at, account, `+upstreamAccountNameExpr+`, session, seq, model, status, request_bytes, response_bytes, response_truncated
 		FROM upstream_calls
 		WHERE call_token != '' AND call_token = (SELECT call_token FROM requests WHERE id = ?) AND at >= ? ORDER BY id`, requestID, upstreamCutoff())
 	if err != nil {
@@ -105,7 +105,7 @@ func (s *Store) UpstreamCall(ctx context.Context, id int64) (UpstreamCall, error
 	var c UpstreamCall
 	var at int64
 	var request, response []byte
-	err := s.db.QueryRowContext(ctx, `SELECT id, at, call_token, account, `+upstreamAccountNameExpr+`, session, seq, model, status, request, response, response_truncated
+	err := s.ro.QueryRowContext(ctx, `SELECT id, at, call_token, account, `+upstreamAccountNameExpr+`, session, seq, model, status, request, response, response_truncated
 		FROM upstream_calls WHERE id = ? AND at >= ?`, id, upstreamCutoff()).
 		Scan(&c.ID, &at, &c.CallToken, &c.Account, &c.AccountName, &c.Session, &c.Seq, &c.Model, &c.Status, &request, &response, &c.ResponseTruncated)
 	if errors.Is(err, sql.ErrNoRows) {

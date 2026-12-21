@@ -1,10 +1,12 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -129,7 +131,7 @@ func (s *Store) AddRequest(ctx context.Context, r Request) error {
 	defer tx.Rollback()
 
 	if r.ParentID == 0 && r.ParentToken != "" {
-		err := tx.QueryRowContext(ctx, `SELECT id FROM requests WHERE call_token = ? ORDER BY id DESC LIMIT 1`, r.ParentToken).Scan(&r.ParentID)
+		err := tx.QueryRowContext(ctx, `SELECT id FROM requests WHERE call_token != '' AND call_token = ? ORDER BY id DESC LIMIT 1`, r.ParentToken).Scan(&r.ParentID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -148,7 +150,7 @@ func (s *Store) AddRequest(ctx context.Context, r Request) error {
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE requests SET parent_id = ? WHERE parent_token = ? AND parent_id = 0`, insertedID, r.CallToken); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE requests SET parent_id = ? WHERE parent_token != '' AND parent_token = ? AND parent_id = 0`, insertedID, r.CallToken); err != nil {
 			return err
 		}
 	}
@@ -212,10 +214,7 @@ func (s *Store) Requests(ctx context.Context, f RequestFilter, beforeID int64, l
 		where += " AND id < ?"
 		args = append(args, beforeID)
 	}
-	cutoff := upstreamCutoff()
-	upstream := `(SELECT COUNT(*) FROM upstream_calls u WHERE u.call_token = requests.call_token AND requests.call_token != '' AND u.at >= ?)`
-	topArgs := append([]any{cutoff}, args...)
-	rows, err := s.db.QueryContext(ctx, `SELECT `+requestColumns+`, `+upstream+` FROM requests`+where+` ORDER BY id DESC LIMIT ?`, append(topArgs, limit)...)
+	rows, err := s.ro.QueryContext(ctx, `SELECT `+requestColumns+` FROM requests`+where+` ORDER BY id DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -223,22 +222,24 @@ func (s *Store) Requests(ctx context.Context, f RequestFilter, beforeID int64, l
 	if err != nil || len(out) == 0 {
 		return out, err
 	}
+	if err := s.fillUpstreamCounts(ctx, out, upstreamCutoff()); err != nil {
+		return nil, err
+	}
 
 	placeholders := make([]string, len(out))
-	childArgs := make([]any, 0, len(out)+2)
-	childArgs = append(childArgs, cutoff)
+	childArgs := make([]any, 0, len(out)+1)
 	byID := make(map[int64]int, len(out))
 	for i := range out {
 		placeholders[i] = "?"
 		childArgs = append(childArgs, out[i].ID)
 		byID[out[i].ID] = i
 	}
-	childWhere := ` WHERE parent_id IN (` + strings.Join(placeholders, ",") + `)`
+	childWhere := ` WHERE parent_id != 0 AND parent_id IN (` + strings.Join(placeholders, ",") + `)`
 	if f.KeyHash != "" {
 		childWhere += ` AND key_hash = ?`
 		childArgs = append(childArgs, f.KeyHash)
 	}
-	childRows, err := s.db.QueryContext(ctx, `SELECT `+requestColumns+`, `+upstream+` FROM requests`+childWhere+` ORDER BY id ASC`, childArgs...)
+	childRows, err := s.ro.QueryContext(ctx, `SELECT `+requestColumns+` FROM requests`+childWhere+` ORDER BY id ASC`, childArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -254,6 +255,47 @@ func (s *Store) Requests(ctx context.Context, f RequestFilter, beforeID int64, l
 	return out, nil
 }
 
+func (s *Store) fillUpstreamCounts(ctx context.Context, reqs []Request, cutoff int64) error {
+	byToken := make(map[string][]int)
+	for i := range reqs {
+		if tok := reqs[i].CallToken; tok != "" {
+			byToken[tok] = append(byToken[tok], i)
+		}
+	}
+	if len(byToken) == 0 {
+		return nil
+	}
+	var anyKept bool
+	if err := s.ro.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM upstream_calls WHERE at >= ?)`, cutoff).Scan(&anyKept); err != nil || !anyKept {
+		return err
+	}
+	placeholders := make([]string, 0, len(byToken))
+	args := make([]any, 0, len(byToken)+1)
+	for tok := range byToken {
+		placeholders = append(placeholders, "?")
+		args = append(args, tok)
+	}
+	args = append(args, cutoff)
+	rows, err := s.ro.QueryContext(ctx, `SELECT call_token, COUNT(*) FROM upstream_calls
+		WHERE call_token != '' AND call_token IN (`+strings.Join(placeholders, ",")+`) AND at >= ?
+		GROUP BY call_token`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var tok string
+		var count int
+		if err := rows.Scan(&tok, &count); err != nil {
+			return err
+		}
+		for _, idx := range byToken[tok] {
+			reqs[idx].Upstream = count
+		}
+	}
+	return rows.Err()
+}
+
 func scanRequests(rows *sql.Rows) ([]Request, error) {
 	defer rows.Close()
 	var out []Request
@@ -263,7 +305,7 @@ func scanRequests(rows *sql.Rows) ([]Request, error) {
 		var ttft sql.NullInt64
 		var cost, quota sql.NullFloat64
 		if err := rows.Scan(&r.ID, &at, &r.KeyHash, &r.KeyName, &r.Account, &r.AccountName, &r.Model, &r.Slug, &r.Effort, &r.API, &r.Stream, &r.Anchor, &r.Mode, &r.ReplayReason, &r.Status, &r.Error, &r.Finish,
-			&duration, &ttft, &r.Input, &r.Cached, &r.Output, &r.Reasoning, &cost, &r.QuotaGroup, &quota, &r.QuotaSkip, &r.CallToken, &r.ParentID, &r.ParentToken, &r.Session, &r.Upstream); err != nil {
+			&duration, &ttft, &r.Input, &r.Cached, &r.Output, &r.Reasoning, &cost, &r.QuotaGroup, &quota, &r.QuotaSkip, &r.CallToken, &r.ParentID, &r.ParentToken, &r.Session); err != nil {
 			return nil, err
 		}
 		r.At, r.Duration = time.UnixMilli(at), time.Duration(duration)*time.Millisecond
@@ -339,7 +381,7 @@ func (s *Store) Summarize(ctx context.Context, f RequestFilter, by SummaryBy, tz
 		return nil, fmt.Errorf("unknown grouping %q", by)
 	}
 	where, args := f.where()
-	rows, err := s.db.QueryContext(ctx, `SELECT `+group+`, `+keyName+`, `+accountName+`, COUNT(*), SUM(status != 'ok' AND status != 'cancelled'), SUM(input), SUM(cached), SUM(output), SUM(reasoning),
+	rows, err := s.ro.QueryContext(ctx, `SELECT `+group+`, `+keyName+`, `+accountName+`, COUNT(*), SUM(status != 'ok' AND status != 'cancelled'), SUM(input), SUM(cached), SUM(output), SUM(reasoning),
 		COALESCE(SUM(cost_usd), 0), SUM(cost_usd IS NULL AND input + output > 0)
 		FROM requests`+where+` GROUP BY 1 ORDER BY 1`, args...)
 	if err != nil {
@@ -362,7 +404,7 @@ func (s *Store) Summarize(ctx context.Context, f RequestFilter, by SummaryBy, tz
 func (s *Store) EarliestRequest(ctx context.Context, f RequestFilter) (time.Time, error) {
 	where, args := f.where()
 	var ms sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT MIN(at) FROM requests`+where, args...).Scan(&ms); err != nil {
+	if err := s.ro.QueryRowContext(ctx, `SELECT MIN(at) FROM requests`+where, args...).Scan(&ms); err != nil {
 		return time.Time{}, err
 	}
 	if !ms.Valid {
@@ -377,51 +419,122 @@ type RequestKey struct {
 	Name string `json:"name"`
 }
 
-// RequestKeys lists the keys of requests since the given time by name,
-// for filter menus.
-func (s *Store) RequestKeys(ctx context.Context, since time.Time) ([]RequestKey, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key_hash, `+requestKeyNameAggExpr+` FROM requests WHERE `+topLevelRequestCond+` AND at >= ? GROUP BY 1 ORDER BY 2, 1`, since.UnixMilli())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []RequestKey
-	for rows.Next() {
-		var k RequestKey
-		if err := rows.Scan(&k.Hash, &k.Name); err != nil {
-			return nil, err
-		}
-		out = append(out, k)
-	}
-	return out, rows.Err()
-}
-
 // RequestAccount is an account seen in requests.
 type RequestAccount struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 }
 
+// FilterValues collects the distinct keys, models, and accounts of matching
+// top-level requests in a single index range scan, resolving live key and
+// account display names.
+func (s *Store) FilterValues(ctx context.Context, f RequestFilter) ([]RequestKey, []string, []RequestAccount, error) {
+	where, args := f.where()
+	rows, err := s.ro.QueryContext(ctx, `SELECT key_hash, key_name, model, account, account_name FROM requests`+where, args...)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	keyNames := map[string]string{}
+	modelSet := map[string]struct{}{}
+	acctNames := map[string]string{}
+	for rows.Next() {
+		var kh, kn, model, acct, an string
+		if err := rows.Scan(&kh, &kn, &model, &acct, &an); err != nil {
+			rows.Close()
+			return nil, nil, nil, err
+		}
+		if prev, seen := keyNames[kh]; !seen || kn > prev {
+			keyNames[kh] = kn
+		}
+		if model != "" {
+			modelSet[model] = struct{}{}
+		}
+		if acct != "" {
+			if prev, seen := acctNames[acct]; !seen || an > prev {
+				acctNames[acct] = an
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, nil, err
+	}
+	rows.Close()
+
+	var keys []RequestKey
+	if len(keyNames) > 0 {
+		if err := s.overlayNames(ctx, `SELECT hash, name FROM api_keys`, keyNames); err != nil {
+			return nil, nil, nil, err
+		}
+		keys = make([]RequestKey, 0, len(keyNames))
+		for hash, name := range keyNames {
+			keys = append(keys, RequestKey{Hash: hash, Name: name})
+		}
+		slices.SortFunc(keys, func(a, b RequestKey) int {
+			return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Hash, b.Hash))
+		})
+	}
+
+	var models []string
+	if len(modelSet) > 0 {
+		models = make([]string, 0, len(modelSet))
+		for m := range modelSet {
+			models = append(models, m)
+		}
+		slices.Sort(models)
+	}
+
+	var accounts []RequestAccount
+	if len(acctNames) > 0 {
+		for id, name := range acctNames {
+			if name == "" {
+				acctNames[id] = id
+			}
+		}
+		if err := s.overlayNames(ctx, `SELECT id, name FROM accounts`, acctNames); err != nil {
+			return nil, nil, nil, err
+		}
+		accounts = make([]RequestAccount, 0, len(acctNames))
+		for id, name := range acctNames {
+			accounts = append(accounts, RequestAccount{ID: id, Name: name})
+		}
+		slices.SortFunc(accounts, func(a, b RequestAccount) int {
+			return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
+		})
+	}
+	return keys, models, accounts, nil
+}
+
+func (s *Store) overlayNames(ctx context.Context, query string, dst map[string]string) error {
+	rows, err := s.ro.QueryContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return err
+		}
+		if _, ok := dst[id]; ok {
+			dst[id] = name
+		}
+	}
+	return rows.Err()
+}
+
+// RequestKeys lists the keys of requests since the given time by name,
+// for filter menus.
+func (s *Store) RequestKeys(ctx context.Context, since time.Time) ([]RequestKey, error) {
+	keys, _, _, err := s.FilterValues(ctx, RequestFilter{Since: since})
+	return keys, err
+}
+
 // RequestAccounts lists the accounts of matching requests by name, for
 // filter menus.
 func (s *Store) RequestAccounts(ctx context.Context, f RequestFilter) ([]RequestAccount, error) {
-	where, args := f.where()
-	where += " AND account != ''"
-	rows, err := s.db.QueryContext(ctx, `SELECT account, COALESCE((SELECT name FROM accounts WHERE id = requests.account), NULLIF(MAX(account_name), ''), account)
-		FROM requests`+where+` GROUP BY 1 ORDER BY 2, 1`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []RequestAccount
-	for rows.Next() {
-		var a RequestAccount
-		if err := rows.Scan(&a.ID, &a.Name); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
+	_, _, accounts, err := s.FilterValues(ctx, f)
+	return accounts, err
 }
 
 // Distinct lists the values of a request column (model, account) in
@@ -433,7 +546,7 @@ func (s *Store) Distinct(ctx context.Context, by SummaryBy, f RequestFilter) ([]
 	}
 	where, args := f.where()
 	where += " AND " + column + " != ''"
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT `+column+` FROM requests`+where+` ORDER BY 1`, args...)
+	rows, err := s.ro.QueryContext(ctx, `SELECT DISTINCT `+column+` FROM requests`+where+` ORDER BY 1`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -466,7 +579,7 @@ const unsettled = `account = ? AND quota_group = ? AND quota_used IS NULL AND qu
 
 // QuotaWeights lists the unsettled requests that ended by through.
 func (s *Store) QuotaWeights(ctx context.Context, account, group string, through time.Time) ([]QuotaWeight, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, at + duration_ms, cost_usd, input + output FROM requests WHERE `+unsettled,
+	rows, err := s.ro.QueryContext(ctx, `SELECT id, at + duration_ms, cost_usd, input + output FROM requests WHERE `+unsettled,
 		account, group, through.UnixMilli())
 	if err != nil {
 		return nil, err
@@ -531,7 +644,7 @@ func (s *Store) AttributeQuota(ctx context.Context, account, bucket string, thro
 // that have neither a quota share nor a skip reason.
 func (s *Store) HasUnsettledQuota(ctx context.Context, account string) (bool, error) {
 	var found bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM requests
+	err := s.ro.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM requests
 		WHERE account = ? AND quota_used IS NULL AND quota_skip = '' AND input + output > 0)`, account).Scan(&found)
 	return found, err
 }
@@ -571,7 +684,7 @@ func (s *Store) KeySpends(ctx context.Context, keyHash string) ([]KeySpend, erro
 		query += ` WHERE key_hash = ?`
 		args = append(args, keyHash)
 	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.ro.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -606,7 +719,7 @@ func (s *Store) KeyTotals(ctx context.Context, keyHash string) ([]KeyTotal, erro
 		args = append(args, keyHash)
 	}
 	query += ` ORDER BY key_hash, input + output DESC, model`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.ro.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -642,7 +755,7 @@ func (s *Store) KeyQuotas(ctx context.Context, keyHash string) ([]KeyQuota, erro
 		args = append(args, keyHash)
 	}
 	query += ` ORDER BY key_hash, grp, used DESC, 3, account`
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.ro.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -675,7 +788,7 @@ func (s *Store) QuotaUses(ctx context.Context, f RequestFilter) ([]QuotaUse, err
 	where, args := f.where()
 	where += " AND quota_used IS NOT NULL"
 	nameExpr := `COALESCE((SELECT name FROM accounts WHERE id = requests.account), NULLIF(MAX(requests.account_name), ''), requests.account)`
-	rows, err := s.db.QueryContext(ctx, `SELECT key_hash, `+requestKeyNameAggExpr+`, account, `+nameExpr+`, quota_group, SUM(quota_used) FROM requests`+where+`
+	rows, err := s.ro.QueryContext(ctx, `SELECT key_hash, `+requestKeyNameAggExpr+`, account, `+nameExpr+`, quota_group, SUM(quota_used) FROM requests`+where+`
 		GROUP BY 1, 3, 5 ORDER BY 4, 3, 5, 2`, args...)
 	if err != nil {
 		return nil, err
@@ -704,18 +817,24 @@ type ModelUsage struct {
 	Unpriced  int64   `json:"unpriced"`
 }
 
+// maxAccountUsageLookback bounds how far before since a turn could have
+// started while ending at or after since, so SQLite range-scans
+// requests_account_at instead of the account's full history.
+const maxAccountUsageLookback = 24 * time.Hour
+
 // AccountGroupUsage totals the account's requests in group whose end
 // time (at + duration_ms) is at or after since, grouped by model and
 // ordered by list-price spend then total tokens descending. Only requests
 // that used tokens count.
 func (s *Store) AccountGroupUsage(ctx context.Context, account, group string, since time.Time) ([]ModelUsage, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT model, COUNT(*), SUM(input), SUM(cached), SUM(output), SUM(reasoning),
+	minStart := since.Add(-maxAccountUsageLookback)
+	rows, err := s.ro.QueryContext(ctx, `SELECT model, COUNT(*), SUM(input), SUM(cached), SUM(output), SUM(reasoning),
 		COALESCE(SUM(cost_usd), 0), SUM(cost_usd IS NULL)
 		FROM requests
-		WHERE account = ? AND quota_group = ? AND at + duration_ms >= ? AND input + output > 0
+		WHERE account = ? AND quota_group = ? AND at >= ? AND at + duration_ms >= ? AND input + output > 0
 		GROUP BY model
 		ORDER BY COALESCE(SUM(cost_usd), 0) DESC, SUM(input + output) DESC, model`,
-		account, group, since.UnixMilli())
+		account, group, minStart.UnixMilli(), since.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -739,7 +858,7 @@ func (s *Store) LastAccountGroupRequestEnd(ctx context.Context, account, group s
 	// still matching long-running turns that began before since.
 	minStart := since.Add(-time.Hour)
 	var latest sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT MAX(at + duration_ms) FROM requests
+	err := s.ro.QueryRowContext(ctx, `SELECT MAX(at + duration_ms) FROM requests
 		WHERE account = ? AND quota_group = ? AND at >= ? AND at + duration_ms >= ? AND input + output > 0`,
 		account, group, minStart.UnixMilli(), since.UnixMilli()).Scan(&latest)
 	if err != nil {

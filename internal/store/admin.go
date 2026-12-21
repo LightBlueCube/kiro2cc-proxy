@@ -28,7 +28,7 @@ func (s *Store) AddAdminSession(ctx context.Context, a AdminSession) error {
 }
 
 func (s *Store) AdminSession(ctx context.Context, tokenHash []byte) (AdminSession, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT token_hash, public_id, csrf, created_at, seen_at, expires_at, ip, user_agent
+	row := s.ro.QueryRowContext(ctx, `SELECT token_hash, public_id, csrf, created_at, seen_at, expires_at, ip, user_agent
 		FROM admin_sessions WHERE token_hash = ?`, tokenHash)
 	a, err := scanAdminSession(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -38,7 +38,7 @@ func (s *Store) AdminSession(ctx context.Context, tokenHash []byte) (AdminSessio
 }
 
 func (s *Store) AdminSessions(ctx context.Context) ([]AdminSession, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT token_hash, public_id, csrf, created_at, seen_at, expires_at, ip, user_agent
+	rows, err := s.ro.QueryContext(ctx, `SELECT token_hash, public_id, csrf, created_at, seen_at, expires_at, ip, user_agent
 		FROM admin_sessions ORDER BY seen_at DESC`)
 	if err != nil {
 		return nil, err
@@ -113,7 +113,7 @@ func (s *Store) AuditLog(ctx context.Context, beforeID int64, limit int) ([]Audi
 		query = `SELECT id, at, ip, action, detail FROM audit WHERE id < ? ORDER BY id DESC LIMIT ?`
 		args = []any{beforeID, limit}
 	}
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.ro.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

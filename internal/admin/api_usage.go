@@ -197,38 +197,33 @@ func (h *Handler) filterValues(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "since is Unix milliseconds")
 		return
 	}
-	keys := []store.RequestKey{}
-	if _, isUser := currentUserKey(r); !isUser {
-		var err error
-		keys, err = h.store.RequestKeys(r.Context(), f.Since)
-		if err != nil {
-			h.internalError(w, "list filter values", err)
-			return
-		}
-		if keys == nil {
-			keys = []store.RequestKey{}
-		}
-	}
-	out := map[string]any{"key": keys}
+	_, isUser := currentUserKey(r)
 	distinctFilter := store.RequestFilter{KeyHash: f.KeyHash, Since: f.Since}
-	models, err := h.store.Distinct(r.Context(), store.ByModel, distinctFilter)
+	rawKeys, models, accounts, err := h.store.FilterValues(r.Context(), distinctFilter)
 	if err != nil {
 		h.internalError(w, "list filter values", err)
 		return
+	}
+	keys := []store.RequestKey{}
+	if !isUser {
+		if f.KeyHash != "" {
+			rawKeys, err = h.store.RequestKeys(r.Context(), f.Since)
+			if err != nil {
+				h.internalError(w, "list filter values", err)
+				return
+			}
+		}
+		if rawKeys != nil {
+			keys = rawKeys
+		}
 	}
 	if models == nil {
 		models = []string{}
 	}
-	out["model"] = models
-	accounts, err := h.store.RequestAccounts(r.Context(), distinctFilter)
-	if err != nil {
-		h.internalError(w, "list filter values", err)
-		return
-	}
 	if accounts == nil {
 		accounts = []store.RequestAccount{}
 	}
-	out["account"] = accounts
+	out := map[string]any{"key": keys, "model": models, "account": accounts}
 	earliest, err := h.store.EarliestRequest(r.Context(), store.RequestFilter{KeyHash: f.KeyHash})
 	if err != nil {
 		h.internalError(w, "list filter values", err)
