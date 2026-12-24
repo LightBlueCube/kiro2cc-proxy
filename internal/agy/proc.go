@@ -37,6 +37,10 @@ const (
 	sessionOpTimeout    = 20 * time.Second
 	killGrace           = 750 * time.Millisecond
 	stderrTailBytes     = 8 << 10
+
+	// agy compares os.Getenv("AGY_CLI_DISABLE_AUTO_UPDATE") == "true" literally;
+	// the binary is pinned and must not replace itself.
+	disableAutoUpdateEnv = "AGY_CLI_DISABLE_AUTO_UPDATE=true"
 )
 
 // ProcConfig describes one agy acp process.
@@ -182,8 +186,7 @@ func StartProc(ctx context.Context, cfg ProcConfig) (*Proc, error) {
 		"HOME=" + cfg.Home,
 		"PATH=" + os.Getenv("PATH"),
 		"LANG=C.UTF-8",
-		// The binary is pinned; agy must not replace itself.
-		"AGY_CLI_DISABLE_AUTO_UPDATE=1",
+		disableAutoUpdateEnv,
 	}, cfg.Env...)
 	// Own process group: teardown also kills agy's helpers and workers.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

@@ -68,7 +68,7 @@ func StartLogin(ctx context.Context, cfg LoginConfig) (*Login, error) {
 		"HOME=" + cfg.Home,
 		"PATH=" + os.Getenv("PATH"),
 		"LANG=C.UTF-8",
-		"AGY_CLI_DISABLE_AUTO_UPDATE=1",
+		disableAutoUpdateEnv,
 	}, cfg.Env...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()

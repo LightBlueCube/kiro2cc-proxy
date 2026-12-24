@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -467,5 +468,39 @@ func TestForceStopFallsBackToKillingProcessWhenFrontHangs(t *testing.T) {
 	}
 	if out := turn1.Outcome(); out.Err != nil || out.StopReason != StopCancelled {
 		t.Fatalf("turn1 outcome = %+v, want StopCancelled", out)
+	}
+}
+
+func TestStartProcAndLoginDisableAutoUpdateAndTelemetry(t *testing.T) {
+	proc, _ := startFakeProc(t)
+	if !slices.Contains(proc.cmd.Args, "--disable-telemetry") {
+		t.Fatalf("StartProc args = %v, missing --disable-telemetry", proc.cmd.Args)
+	}
+	if !slices.Contains(proc.cmd.Env, "AGY_CLI_DISABLE_AUTO_UPDATE=true") {
+		t.Fatalf("StartProc env = %v, missing AGY_CLI_DISABLE_AUTO_UPDATE=true", proc.cmd.Env)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	login, err := StartLogin(context.Background(), LoginConfig{
+		Bin:       exe,
+		Home:      dir,
+		GeminiDir: filepath.Join(dir, "gemini"),
+		Workdir:   dir,
+		Env:       []string{agytest.EnvRun + "=1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(login.Close)
+
+	if !slices.Contains(login.cmd.Args, "--disable-telemetry") {
+		t.Fatalf("StartLogin args = %v, missing --disable-telemetry", login.cmd.Args)
+	}
+	if !slices.Contains(login.cmd.Env, "AGY_CLI_DISABLE_AUTO_UPDATE=true") {
+		t.Fatalf("StartLogin env = %v, missing AGY_CLI_DISABLE_AUTO_UPDATE=true", login.cmd.Env)
 	}
 }
