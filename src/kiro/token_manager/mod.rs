@@ -20,6 +20,7 @@ pub(crate) fn is_token_expiring_within(
         .map(|expires| expires <= Utc::now() + Duration::minutes(minutes))
 }
 
+mod catalog;
 mod entry;
 mod manager;
 mod probe;
@@ -29,6 +30,7 @@ mod types;
 mod unreachable;
 mod upstream_failures;
 
+pub use catalog::CatalogRefresh;
 pub use entry::{AccountError, DisabledReason, HealthStatus};
 pub use probe::AccountsCoolingDown;
 pub(crate) use refresh::UsageLimitsUnsupportedError;

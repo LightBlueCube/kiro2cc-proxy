@@ -272,11 +272,23 @@ export interface ModelItem {
   released_at?: string | null
   /** 官方模型描述；上游未返回或回退静态表时为 null */
   description?: string | null
+  /** 支持该模型的账号 ID（仅含已成功拉取过模型列表的账号）；回退静态表时为空 */
+  supported_account_ids?: number[]
+}
+
+/** 参与模型并集的账号（已启用账号） */
+export interface ModelAccount {
+  id: number
+  email?: string | null
+  /** 是否已成功拉取过该账号的模型列表；false 表示支持情况未知，不等于不支持 */
+  known: boolean
 }
 
 export interface ModelsResponse {
   object: string
   data: ModelItem[]
+  /** 参与并集的账号；单账号视图为空 */
+  accounts?: ModelAccount[]
 }
 
 // 更新日志（字段名与后端 AdminReleaseNote 结构体保持一致，非 camelCase）

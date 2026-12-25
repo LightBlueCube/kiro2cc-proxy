@@ -47,23 +47,10 @@ impl MultiTokenManager {
         }
     }
 
-    /// 获取当前支持的模型列表（含官方费率倍率），取任意可用账号
-    pub async fn list_available_models(&self) -> anyhow::Result<AvailableModelsResponse> {
-        let ctx = self.acquire_context(None).await?;
-        let effective_proxy = ctx.credentials.effective_proxy(self.proxy.as_ref());
-        list_available_models(
-            &ctx.credentials,
-            &self.config,
-            &ctx.token,
-            effective_proxy.as_ref(),
-        )
-        .await
-    }
-
     /// 获取指定账号支持的模型列表（含官方费率倍率）
     ///
-    /// 与 list_available_models（取任意可用账号）不同，此方法按 id 指定账号查询，
-    /// 用于 Admin API 展示单账号支持的模型。上游调用失败时直接返回错误，不回退静态表。
+    /// 按 id 指定账号查询，用于 Admin API 展示单账号支持的模型和刷新账号模型目录。
+    /// 上游调用失败时直接返回错误，不回退静态表。
     pub async fn list_available_models_for(
         &self,
         id: u64,

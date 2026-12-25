@@ -500,7 +500,18 @@ export function useSetAuthKeys() {
 export function useModels() {
   return useQuery({
     queryKey: ['models'],
-    queryFn: getModels,
+    queryFn: () => getModels(),
+  })
+}
+
+// 重新拉取所有已启用账号的模型列表，并用结果更新模型清单缓存
+export function useRefreshModels() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: () => getModels(true),
+    onSuccess: (data) => {
+      queryClient.setQueryData(['models'], data)
+    },
   })
 }
 

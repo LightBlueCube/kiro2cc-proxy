@@ -3,6 +3,7 @@
 
 use crate::anthropic::middleware::{ApiKeyContext, AppState};
 use crate::anthropic::types::{ErrorResponse, Model, ModelsResponse};
+use crate::kiro::token_manager::CatalogRefresh;
 
 use axum::{
     Extension,
@@ -64,25 +65,26 @@ pub(crate) async fn fetch_models_dynamic(state: &AppState) -> Vec<Model> {
         return hit;
     }
 
-    // 缓存缺失/过期，尝试刷新上游（仅此处涉及网络；结果归一化为 Option<Vec<Model>>）
-    let refreshed: Option<Vec<Model>> = match provider.token_manager().list_available_models().await
-    {
-        Ok(resp) if !resp.models.is_empty() => {
-            let models: Vec<Model> = resp.models.iter().map(available_model_to_model).collect();
-            Some(if models_official_aliases_enabled() {
-                with_official_aliases(models)
-            } else {
-                models
-            })
-        }
-        Ok(_) => {
-            tracing::warn!("上游模型列表为空，回退缓存/静态表");
-            None
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "刷新上游模型列表失败，回退缓存/静态表");
-            None
-        }
+    // 缓存缺失/过期，从账号模型目录取所有已启用账号的并集（仅此处涉及网络；
+    // 结果归一化为 Option<Vec<Model>>）
+    let catalog = provider
+        .token_manager()
+        .model_catalog(CatalogRefresh::IfStale)
+        .await;
+    let refreshed: Option<Vec<Model>> = if catalog.models.is_empty() {
+        tracing::warn!("没有任何已启用账号返回模型列表，回退缓存/静态表");
+        None
+    } else {
+        let models: Vec<Model> = catalog
+            .models
+            .iter()
+            .map(|m| available_model_to_model(&m.info))
+            .collect();
+        Some(if models_official_aliases_enabled() {
+            with_official_aliases(models)
+        } else {
+            models
+        })
     };
 
     resolve_after_refresh(&state.model_cache, refreshed)

@@ -179,7 +179,7 @@ impl KiroProvider {
     }
 
     /// 获取 token_manager 的引用
-    pub fn token_manager(&self) -> &MultiTokenManager {
+    pub fn token_manager(&self) -> &Arc<MultiTokenManager> {
         &self.token_manager
     }
 

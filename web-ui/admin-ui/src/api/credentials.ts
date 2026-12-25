@@ -378,8 +378,9 @@ export async function setAuthKeys(payload: { adminPsw?: string }): Promise<{ suc
 
 // ============ 支持的模型 ============
 
-export async function getModels(): Promise<ModelsResponse> {
-  const { data } = await api.get<ModelsResponse>('/models')
+// refresh=true 时重新拉取所有已启用账号的模型列表，否则只拉取过期的
+export async function getModels(refresh = false): Promise<ModelsResponse> {
+  const { data } = await api.get<ModelsResponse>('/models', { params: refresh ? { refresh: true } : undefined })
   return data
 }
 

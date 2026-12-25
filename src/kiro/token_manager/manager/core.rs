@@ -1,4 +1,5 @@
 //! MultiTokenManager 核心：构造初始化、配置读取、每凭据 RPM 上限等基础能力。
+use super::super::catalog::ModelCatalog;
 use super::super::entry::{CredentialEntry, DisabledReason, HealthStatus};
 use super::super::probe::AccountsCoolingDown;
 use super::super::refresh::{is_token_expired, is_token_expiring_soon, refresh_token};
@@ -169,6 +170,8 @@ impl MultiTokenManager {
             max_concurrency_per_credential: AtomicU32::new(max_concurrency),
             model_support: Mutex::new(HashMap::new()),
             model_support_refresh_lock: TokioMutex::new(()),
+            model_catalog: ModelCatalog::default(),
+            model_catalog_refresh_lock: TokioMutex::new(()),
         };
 
         // 持久化历史最大 ID 计数器（即使本次没有新增账号，也要确保计数器文件与内存一致，

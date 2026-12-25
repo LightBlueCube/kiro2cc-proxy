@@ -224,8 +224,9 @@ impl MultiTokenManager {
         }
     }
 
-    /// 丢弃某账号的探测结果（账号被修改或删除后，旧结果不再可信）
+    /// 丢弃某账号的探测结果和模型目录结果（账号被修改或删除后，旧结果不再可信）
     pub(crate) fn invalidate_model_support(&self, id: u64) {
         self.model_support.lock().remove(&id);
+        self.model_catalog.invalidate(id);
     }
 }

@@ -5,6 +5,7 @@ mod basic;
 mod credentials;
 mod ext_idp;
 mod health;
+mod model_catalog;
 mod model_routing;
 mod multi;
 mod recovery;

@@ -11,15 +11,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::kiro::model::credentials::KiroCredentials;
 use crate::kiro::token_manager::{
-    HammerModeState, MultiTokenManager, UsageLimitsUnsupportedError,
+    CatalogRefresh, HammerModeState, MultiTokenManager, UsageLimitsUnsupportedError,
 };
 use crate::model::throttle_log::ThrottleLogStore;
 
 use super::error::AdminServiceError;
 use super::types::{
-    AddCredentialRequest, AddCredentialResponse, AdminModelItem, AdminModelsResponse,
-    BalanceResponse, CredentialStatusItem, CredentialsStatusResponse, LoadBalancingModeResponse,
-    SetLoadBalancingModeRequest, UpdateCredentialRequest,
+    AddCredentialRequest, AddCredentialResponse, AdminModelAccount, AdminModelItem,
+    AdminModelsResponse, BalanceResponse, CredentialStatusItem, CredentialsStatusResponse,
+    LoadBalancingModeResponse, SetLoadBalancingModeRequest, UpdateCredentialRequest,
 };
 
 /// 余额缓存过期时间（秒），5 分钟
@@ -40,6 +40,7 @@ struct CachedBalance {
 /// 复用 `handlers::available_model_to_model` 完成 `Model` 映射，附加 Admin 专属的费率倍率。
 fn live_model_to_admin_item(
     info: &crate::kiro::model::available_models::AvailableModelInfo,
+    supported_account_ids: Vec<u64>,
     release: &super::model_release::ModelReleaseTracker,
 ) -> super::types::AdminModelItem {
     super::types::AdminModelItem {
@@ -47,6 +48,7 @@ fn live_model_to_admin_item(
         rate_multiplier: info.rate_multiplier,
         released_at: release.release_date(&info.model_id),
         description: info.description.clone(),
+        supported_account_ids,
     }
 }
 
@@ -62,6 +64,7 @@ fn fallback_model_to_admin_item(
         model,
         rate_multiplier: None,
         description: None,
+        supported_account_ids: Vec::new(),
     }
 }
 
@@ -317,35 +320,56 @@ impl AdminService {
         })
     }
 
-    /// 获取当前支持模型列表（直接来源于上游 ListAvailableModels 实时响应）
+    /// 获取当前支持模型列表：所有已启用账号上游模型列表的并集，每个模型带支持它的账号
     ///
-    /// 每次实时调用，不做缓存；上游调用失败（无可用账号、网络错误、非 2xx、
-    /// 反序列化失败）时记录日志并回退到本地静态模型表（`rate_multiplier` 全为 `None`）。
-    pub async fn list_admin_models(&self) -> Vec<super::types::AdminModelItem> {
-        let items = match self.token_manager.list_available_models().await {
-            Ok(resp) => {
-                // 仅在上游实时响应成功时登记：首次建立基线，之后新出现的模型记当天日期
-                let ids: Vec<&str> = resp.models.iter().map(|m| m.model_id.as_str()).collect();
-                self.model_release.observe(&ids);
-                resp.models
-                    .iter()
-                    .map(|m| live_model_to_admin_item(m, &self.model_release))
-                    .collect()
-            }
-            Err(e) => {
-                tracing::warn!("获取实时支持模型列表失败，回退到本地静态模型表: {}", e);
-                crate::anthropic::handlers::build_model_list()
-                    .into_iter()
-                    .map(|m| fallback_model_to_admin_item(m, &self.model_release))
-                    .collect()
-            }
+    /// 数据来自账号模型目录（按 `refresh` 刷新，过期时间见 `model_cache_ttl_secs`）。
+    /// 某账号拉取失败时沿用它上次成功的结果。没有任何账号拉取成功过时记录日志并回退到
+    /// 本地静态模型表（`rate_multiplier` 全为 `None`，`supported_account_ids` 为空）。
+    pub async fn list_admin_models(&self, refresh: CatalogRefresh) -> AdminModelsResponse {
+        let catalog = self.token_manager.model_catalog(refresh).await;
+        let accounts = catalog
+            .accounts
+            .iter()
+            .map(|account| AdminModelAccount {
+                id: account.id,
+                email: account.email.clone(),
+                known: account.known,
+            })
+            .collect();
+
+        let items = if catalog.models.is_empty() {
+            tracing::warn!("没有任何已启用账号返回模型列表，回退到本地静态模型表");
+            crate::anthropic::handlers::build_model_list()
+                .into_iter()
+                .map(|m| fallback_model_to_admin_item(m, &self.model_release))
+                .collect()
+        } else {
+            // 仅在上游实时响应成功时登记：首次建立基线，之后新出现的模型记当天日期
+            let ids: Vec<&str> = catalog
+                .models
+                .iter()
+                .map(|m| m.info.model_id.as_str())
+                .collect();
+            self.model_release.observe(&ids);
+            catalog
+                .models
+                .iter()
+                .map(|m| {
+                    live_model_to_admin_item(&m.info, m.supported_by.clone(), &self.model_release)
+                })
+                .collect()
         };
-        group_models_by_family(items)
+
+        AdminModelsResponse {
+            object: "list".to_string(),
+            data: group_models_by_family(items),
+            accounts,
+        }
     }
 
     /// 获取指定账号支持的模型列表（实时查询，不回退静态表）
     ///
-    /// 与 list_admin_models（取任意可用账号 + 失败回退静态表）不同，此方法按 id 指定账号，
+    /// 与 list_admin_models（所有已启用账号的并集 + 失败回退静态表）不同，此方法按 id 指定账号，
     /// 上游调用失败时直接报错，由前端弹窗展示错误（语义更准确：展示该账号当前真实支持的模型）。
     pub async fn list_admin_models_for(
         &self,
@@ -360,11 +384,12 @@ impl AdminService {
         let items: Vec<AdminModelItem> = resp
             .models
             .iter()
-            .map(|m| live_model_to_admin_item(m, &self.model_release))
+            .map(|m| live_model_to_admin_item(m, vec![id], &self.model_release))
             .collect();
         Ok(AdminModelsResponse {
             object: "list".to_string(),
             data: group_models_by_family(items),
+            accounts: Vec::new(),
         })
     }
 
@@ -773,15 +798,17 @@ mod tests {
             1_000_000,
             64_000,
         );
-        let item = live_model_to_admin_item(&info, &ModelReleaseTracker::in_memory());
+        let item = live_model_to_admin_item(&info, vec![1, 3], &ModelReleaseTracker::in_memory());
         assert_eq!(item.model.id, "claude-sonnet-4.6");
         assert_eq!(item.model.display_name, "Claude Sonnet 4.6");
         assert_eq!(item.model.max_tokens, 64_000);
         assert_eq!(item.model.owned_by, "anthropic");
         assert_eq!(item.rate_multiplier, Some(1.3));
+        assert_eq!(item.supported_account_ids, [1, 3]);
 
         let unknown = fake_info("foo-model", "Foo Model", None, 100, 50);
-        let unknown_item = live_model_to_admin_item(&unknown, &ModelReleaseTracker::in_memory());
+        let unknown_item =
+            live_model_to_admin_item(&unknown, Vec::new(), &ModelReleaseTracker::in_memory());
         assert_eq!(unknown_item.model.owned_by, "unknown");
         assert_eq!(unknown_item.rate_multiplier, None);
     }
@@ -796,7 +823,7 @@ mod tests {
             128_000,
         );
         info.description = Some("Claude Opus 5 model".to_string());
-        let item = live_model_to_admin_item(&info, &ModelReleaseTracker::in_memory());
+        let item = live_model_to_admin_item(&info, Vec::new(), &ModelReleaseTracker::in_memory());
         assert_eq!(item.description.as_deref(), Some("Claude Opus 5 model"));
     }
 
@@ -869,6 +896,7 @@ mod tests {
                 rate_multiplier: None,
                 released_at: None,
                 description: None,
+                supported_account_ids: Vec::new(),
             }
         }
 

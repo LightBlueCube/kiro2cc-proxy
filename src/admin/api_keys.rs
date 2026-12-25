@@ -3,20 +3,18 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
+use crate::kiro::token_manager::CatalogRefresh;
 use crate::model::usage::RecordLabels;
 
 use super::{
     middleware::AdminState,
-    types::{
-        AdminErrorResponse, AdminModelsResponse, CreateApiKeyRequest, SuccessResponse,
-        UpdateApiKeyRequest,
-    },
+    types::{AdminErrorResponse, CreateApiKeyRequest, SuccessResponse, UpdateApiKeyRequest},
 };
 
 /// 用量明细展示用的账号标签与 API Key 名称查表
@@ -306,14 +304,27 @@ pub async fn get_credential_30days_summary(
     Json(tracker.get_range_summary_for_credential(id, 30)).into_response()
 }
 
-/// GET /api/admin/models
-/// 获取当前代理支持的完整模型列表（admin 鉴权），直接来源于上游 ListAvailableModels
-/// 实时响应；上游调用失败时回退到本地静态模型表
-pub async fn get_admin_models(State(state): State<AdminState>) -> impl IntoResponse {
-    Json(AdminModelsResponse {
-        object: "list".to_string(),
-        data: state.service.list_admin_models().await,
-    })
+/// `GET /api/admin/models` 的查询参数
+#[derive(Debug, Deserialize)]
+pub struct AdminModelsQuery {
+    /// 为 true 时重新拉取所有已启用账号的模型列表，否则只拉取过期的
+    #[serde(default)]
+    refresh: bool,
+}
+
+/// GET /api/admin/models[?refresh=true]
+/// 获取当前代理支持的完整模型列表（admin 鉴权）：所有已启用账号上游模型列表的并集，
+/// 每个模型带支持它的账号；没有任何账号拉取成功过时回退到本地静态模型表
+pub async fn get_admin_models(
+    State(state): State<AdminState>,
+    Query(query): Query<AdminModelsQuery>,
+) -> impl IntoResponse {
+    let refresh = if query.refresh {
+        CatalogRefresh::Force
+    } else {
+        CatalogRefresh::IfStale
+    };
+    Json(state.service.list_admin_models(refresh).await)
 }
 
 /// GET /api/admin/credentials/:id/models
@@ -497,6 +508,7 @@ mod tests {
     use parking_lot::RwLock;
 
     use super::*;
+    use crate::admin::types::AdminModelsResponse;
     use crate::admin::{middleware::AdminState, service::AdminService};
     use crate::anthropic::handlers::build_model_list;
     use crate::kiro::token_manager::MultiTokenManager;
@@ -511,9 +523,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_admin_models_matches_build_model_list() {
-        let response = get_admin_models(State(empty_admin_state()))
-            .await
-            .into_response();
+        let response = get_admin_models(
+            State(empty_admin_state()),
+            Query(AdminModelsQuery { refresh: false }),
+        )
+        .await
+        .into_response();
         assert_eq!(response.status(), StatusCode::OK);
 
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -542,7 +557,8 @@ mod tests {
             assert!(actual_ids.contains(id), "模型列表应包含 {id}");
         }
 
-        // 零账号场景下 list_available_models 必然失败，触发回退到本地静态模型表
+        // 零账号场景下模型目录为空，触发回退到本地静态模型表
+        assert!(parsed.accounts.is_empty());
         assert!(
             parsed
                 .data

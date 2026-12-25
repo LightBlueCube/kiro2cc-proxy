@@ -1,4 +1,5 @@
 //! MultiTokenManager 类型定义：凭据快照（CredentialEntrySnapshot）、管理器快照与多账号管理器主体结构。
+use super::catalog::ModelCatalog;
 use super::entry::{AccountError, CredentialEntry, DisabledReason, HealthStatus};
 use super::trial::TrialLease;
 use crate::http_client::ProxyConfig;
@@ -189,6 +190,10 @@ pub struct MultiTokenManager {
     pub(crate) model_support: Mutex<HashMap<u64, ModelSupport>>,
     /// 串行化模型可用性探测，避免并发请求对同一批账号重复探测
     pub(crate) model_support_refresh_lock: TokioMutex<()>,
+    /// 各账号的模型列表及其并集（Admin 模型页与 `/v1/models` 的数据来源）；仅在内存中
+    pub(crate) model_catalog: ModelCatalog,
+    /// 串行化模型目录刷新，避免并发请求对同一批账号重复拉取
+    pub(crate) model_catalog_refresh_lock: TokioMutex<()>,
 }
 
 /// 单个账号的模型可用性探测结果

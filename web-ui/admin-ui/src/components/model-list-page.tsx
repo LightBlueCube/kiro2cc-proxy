@@ -9,11 +9,11 @@ import { PageHead } from '@/components/page-head'
 import { SearchBox, Segmented, Toolbar, UpdatedAgo } from '@/components/toolbar'
 import { CELL, ICON_BTN, PANEL, PANEL_FOOT, TH_BASE } from '@/components/table-kit'
 import { TAG_BASE } from '@/components/api-key-row'
-import { useModels } from '@/hooks/use-credentials'
+import { useModels, useRefreshModels } from '@/hooks/use-credentials'
 import { copyToClipboard } from '@/lib/clipboard'
 import { extractErrorMessage } from '@/lib/utils'
 import { localeTag } from '@/lib/locale'
-import type { ModelItem } from '@/types/api'
+import type { ModelAccount, ModelItem } from '@/types/api'
 import {
   AUTO_MODEL_ID,
   FAMILY_AUTO,
@@ -83,12 +83,19 @@ const RATE_STATUS: Readonly<Record<RateStatus, { cls: string; pip: string; label
   missing: { cls: 'border-transparent bg-warn-soft text-warn', pip: 'bg-warn', labelKey: 'models.statusRateMissing' },
 }
 
-type ModelFilter = 'all' | RateStatus
+/** 'partial'：至少有一个账号不支持该模型 */
+type ModelFilter = 'all' | RateStatus | 'partial'
 
 /** 指标卡脚注最多列出的家族数 */
 const FAMILY_PREVIEW = 3
 const EXPORT_FILE_NAME = 'kiro2cc-models.json'
-const COLUMN_WIDTHS: (number | undefined)[] = [44, undefined, 118, 96, 158, 108, 52]
+const COLUMN_WIDTHS: (number | undefined)[] = [44, undefined, 118, 96, 158, 104, 108, 52]
+/** 分组行左侧单元格跨越的列数（序号、模型 ID、提供方、最大输出、倍率），其余列归右侧单元格 */
+const GROUP_LEFT_COLUMNS = 5
+
+function accountLabel(account: ModelAccount): string {
+  return account.email ? account.email : `#${account.id}`
+}
 
 function downloadJson(models: ModelItem[]): void {
   const url = URL.createObjectURL(new Blob([JSON.stringify(models, null, 2)], { type: 'application/json' }))
@@ -104,11 +111,21 @@ function downloadJson(models: ModelItem[]): void {
 
 export function ModelListPage() {
   const { t } = useTranslation()
-  const { data, isLoading, refetch, dataUpdatedAt } = useModels()
+  const { data, isLoading, dataUpdatedAt } = useModels()
+  const refreshModels = useRefreshModels()
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<ModelFilter>('all')
 
   const models = data?.data ?? []
+  // 只有成功拉取过模型列表的账号才能判定「不支持」；拉取失败的账号支持情况未知
+  const accounts = data?.accounts ?? []
+  const knownAccounts = accounts.filter((a) => a.known)
+  const unknownAccountCount = accounts.length - knownAccounts.length
+  const unsupportedAccountsOf = (model: ModelItem): ModelAccount[] => {
+    const supported = new Set(model.supported_account_ids ?? [])
+    return knownAccounts.filter((a) => !supported.has(a.id))
+  }
+  const partialCount = models.filter((m) => unsupportedAccountsOf(m).length > 0).length
   const allRange = rateRange(models)
   const maxRate = allRange?.max ?? 0
   const syncedCount = models.filter((m) => m.rate_multiplier != null).length
@@ -131,20 +148,22 @@ export function ModelListPage() {
   const filtered = models.filter((m) => {
     const hitQuery = q === '' || m.id.toLowerCase().includes(q) || m.display_name.toLowerCase().includes(q)
     const status: RateStatus = m.rate_multiplier != null ? 'synced' : 'missing'
-    return hitQuery && (filter === 'all' || filter === status)
+    const hitFilter =
+      filter === 'all' || filter === status || (filter === 'partial' && unsupportedAccountsOf(m).length > 0)
+    return hitQuery && hitFilter
   })
   // 序号跨家族连续（设计稿 01…19），故按筛选后的平铺顺序预先编号
   const serials = new Map(filtered.map((m, i) => [m.id, i + 1]))
   const groups = groupByFamily(filtered)
 
-  // refetch 默认不抛异常，失败只体现在返回结果上，须显式检查（与其余页刷新同口径）
+  // 手动刷新会让后端重新拉取所有已启用账号的模型列表，而不是只读缓存
   const handleRefresh = async () => {
-    const result = await refetch()
-    if (result.isError) {
-      toast.error(extractErrorMessage(result.error))
-      return
+    try {
+      await refreshModels.mutateAsync()
+      toast.success(t('models.toastRefreshed'))
+    } catch (error) {
+      toast.error(extractErrorMessage(error))
     }
-    toast.success(t('models.toastRefreshed'))
   }
 
   const handleCopyId = async (id: string) => {
@@ -278,8 +297,8 @@ export function ModelListPage() {
 
       {/* 操作条（设计稿 .actionbar）：「调整倍率」「映射规则」依赖未实现的后端写接口，不渲染 */}
       <div className="flex flex-wrap items-center gap-[7px] pt-[15px]">
-        <Button variant="outline" onClick={handleRefresh} disabled={isLoading}>
-          <RotateCw className={isLoading ? 'animate-spin' : ''} aria-hidden="true" />
+        <Button variant="outline" onClick={handleRefresh} disabled={isLoading || refreshModels.isPending}>
+          <RotateCw className={isLoading || refreshModels.isPending ? 'animate-spin' : ''} aria-hidden="true" />
           {t('models.refreshList')}
         </Button>
         <Button variant="outline" onClick={handleCopyAll} disabled={models.length === 0}>
@@ -312,6 +331,7 @@ export function ModelListPage() {
               count: models.length - syncedCount,
               pipClass: 'bg-warn',
             },
+            { key: 'partial', label: t('models.filterPartial'), count: partialCount, pipClass: 'bg-warn' },
           ]}
         />
         <UpdatedAgo dataUpdatedAt={dataUpdatedAt} />
@@ -332,6 +352,7 @@ export function ModelListPage() {
                 <th className={TH_BASE}>{t('models.colProvider')}</th>
                 <th className={`${TH_BASE} text-right`}>{t('models.colMaxTokens')}</th>
                 <th className={TH_BASE}>{t('models.colRateMultiplier')}</th>
+                <th className={TH_BASE}>{t('models.colAccounts')}</th>
                 <th className={TH_BASE}>{t('models.colStatus')}</th>
                 <th className={`${TH_BASE} text-right`}>{t('models.colActions')}</th>
               </tr>
@@ -361,7 +382,7 @@ export function ModelListPage() {
                   <Fragment key={group.name}>
                     {/* 设计稿 .grp 分组行：家族名 + 数量 + 该组倍率区间 */}
                     <tr className="bg-surface-2">
-                      <td colSpan={5} className="border-b-[0.5px] border-hairline px-3 py-[7px]">
+                      <td colSpan={GROUP_LEFT_COLUMNS} className="border-b-[0.5px] border-hairline px-3 py-[7px]">
                         <span className="inline-flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-[0.07em] text-ink-2">
                           <Boxes className="size-[13px] flex-none text-ink-3" strokeWidth={1.7} aria-hidden="true" />
                           {familyLabel(group.name)}
@@ -370,7 +391,10 @@ export function ModelListPage() {
                           </span>
                         </span>
                       </td>
-                      <td colSpan={2} className="border-b-[0.5px] border-hairline px-3 py-[7px] text-right">
+                      <td
+                        colSpan={COLUMN_WIDTHS.length - GROUP_LEFT_COLUMNS}
+                        className="border-b-[0.5px] border-hairline px-3 py-[7px] text-right"
+                      >
                         <span className="whitespace-nowrap font-mono text-[10.5px] tabular-nums text-ink-3">
                           {formatRateRange(rateRange(group.models))}
                         </span>
@@ -382,6 +406,7 @@ export function ModelListPage() {
                       // .mult-bar 宽度按占全清单最大倍率的比例；最大倍率为 0 时全部 0 宽
                       const barWidth = rate != null && maxRate > 0 ? (rate / maxRate) * 100 : 0
                       const isTop = rate != null && maxRate > 0 && rate >= maxRate
+                      const unsupportedAccounts = unsupportedAccountsOf(model)
                       return (
                         <tr key={model.id} className="transition-colors hover:bg-surface-2">
                           <td className={CELL}>
@@ -450,6 +475,26 @@ export function ModelListPage() {
                             )}
                           </td>
                           <td className={CELL}>
+                            {knownAccounts.length === 0 ? (
+                              <span className="font-mono text-[12px] text-ink-3">—</span>
+                            ) : (
+                              <span
+                                className={`whitespace-nowrap font-mono text-[12px] tabular-nums ${
+                                  unsupportedAccounts.length > 0 ? 'font-semibold text-warn' : 'text-ink-2'
+                                }`}
+                                title={
+                                  unsupportedAccounts.length > 0
+                                    ? t('models.accountsUnsupportedTitle', {
+                                        names: unsupportedAccounts.map(accountLabel).join(', '),
+                                      })
+                                    : t('models.accountsAllSupportedTitle')
+                                }
+                              >
+                                {knownAccounts.length - unsupportedAccounts.length}/{knownAccounts.length}
+                              </span>
+                            )}
+                          </td>
+                          <td className={CELL}>
                             <span className={`${TAG_BASE} ${visual.cls}`}>
                               <span className={`size-[5px] flex-none rounded-full ${visual.pip}`} aria-hidden="true" />
                               {t(visual.labelKey)}
@@ -480,6 +525,9 @@ export function ModelListPage() {
 
         <div className={PANEL_FOOT}>
           <span>{t('models.footRateNote')}</span>
+          {unknownAccountCount > 0 && (
+            <span className="text-warn">{t('models.footUnknownAccounts', { n: unknownAccountCount })}</span>
+          )}
           <span className="ml-auto">
             {t('models.footTotals', { models: filtered.length, families: groups.length })}
           </span>

@@ -731,6 +731,18 @@ pub struct AdminModelItem {
     pub released_at: Option<String>,
     /// 官方模型描述；上游未返回或回退静态表时为 None
     pub description: Option<String>,
+    /// 支持该模型的账号 ID（仅含已成功拉取过模型列表的账号）；回退静态表时为空
+    pub supported_account_ids: Vec<u64>,
+}
+
+/// 参与模型并集的账号（已启用账号）
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub struct AdminModelAccount {
+    pub id: u64,
+    pub email: Option<String>,
+    /// 是否已成功拉取过该账号的模型列表；`false` 表示支持情况未知，不等于不支持
+    pub known: bool,
 }
 
 /// 支持模型列表响应
@@ -739,6 +751,8 @@ pub struct AdminModelItem {
 pub struct AdminModelsResponse {
     pub object: String,
     pub data: Vec<AdminModelItem>,
+    /// 参与并集的账号；单账号视图（`/credentials/:id/models`）为空
+    pub accounts: Vec<AdminModelAccount>,
 }
 
 // ============ 更新日志 ============
