@@ -151,10 +151,7 @@ impl KiroProvider {
     }
 
     /// 强灌模式下的本地计数占位：跳过单账号 RPM / 并发上限拦截，仅记录实时 RPM 与在途并发
-    pub(crate) fn reserve_credential_unbounded(
-        &self,
-        credential_id: u64,
-    ) -> Option<InFlightGuard> {
+    pub(crate) fn reserve_credential_unbounded(&self, credential_id: u64) -> Option<InFlightGuard> {
         let rpm = self.rpm_tracker.as_ref()?;
         Some(
             rpm.try_begin_credential_request(credential_id, LocalLimits::default())

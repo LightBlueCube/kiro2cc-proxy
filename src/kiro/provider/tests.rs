@@ -891,7 +891,10 @@ mod tests {
             list.push(auth);
             attempts_cb.lock().push(attempt);
             if list.len() <= 10 {
-                (http::StatusCode::TOO_MANY_REQUESTS, r#"{"message":"throttled"}"#.to_string())
+                (
+                    http::StatusCode::TOO_MANY_REQUESTS,
+                    r#"{"message":"throttled"}"#.to_string(),
+                )
             } else {
                 (http::StatusCode::OK, "ok".to_string())
             }
@@ -924,7 +927,10 @@ mod tests {
         );
         let tokens = seen_tokens.lock().clone();
         assert_eq!(tokens.len(), 11);
-        assert!(tokens.iter().all(|t| t == "Bearer tok-1"), "未超时应始终粘在账号 #1");
+        assert!(
+            tokens.iter().all(|t| t == "Bearer tok-1"),
+            "未超时应始终粘在账号 #1"
+        );
         assert!(
             seen_attempts
                 .lock()
@@ -999,9 +1005,7 @@ mod tests {
                 );
             }
             // 回绕再次轮到账号 #1 时成功
-            if auth == "Bearer tok-1"
-                && saw_second_cb.load(std::sync::atomic::Ordering::Relaxed)
-            {
+            if auth == "Bearer tok-1" && saw_second_cb.load(std::sync::atomic::Ordering::Relaxed) {
                 return (http::StatusCode::OK, "ok-after-loop".to_string());
             }
             (

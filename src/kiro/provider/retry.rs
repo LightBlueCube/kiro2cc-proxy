@@ -498,46 +498,46 @@ impl KiroProvider {
             }
 
             // 选择下一个可用端点（单账号内轮询；强灌模式下忽略 30s 桶封禁）
-            let endpoint = match self.select_endpoint_with_bypass(&ctx.credentials, attempt, hammering)
-            {
-                Some(e) => e,
-                None => {
-                    // 4 桶全封或无支持当前 API 的端点：避让并尝试其它账号
-                    let endpoints: Vec<EndpointName> = self
-                        .api_endpoints(&ctx.credentials)
-                        .iter()
-                        .map(|e| e.name)
-                        .collect();
-                    let ids = endpoints
-                        .iter()
-                        .map(|n| n.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    tracing::info!(
-                        "[ENDPOINT] credential={} 端点全封（{}），避让并尝试其它账号",
-                        cred_id,
-                        ids
-                    );
-                    push_unique(&mut throttled_in_request, cred_id);
-                    push_unique(&mut upstream_throttled, cred_id);
-                    throttled = true;
-                    let err = anyhow::anyhow!(
-                        "All endpoints throttled for credential {} (tried: [{}])",
-                        cred_id,
-                        ids
-                    );
-                    if hammering {
-                        hammer_pin = None;
-                        local_failures += 1;
-                        if local_failures >= effective_pool.max(1) {
-                            return Err(err);
+            let endpoint =
+                match self.select_endpoint_with_bypass(&ctx.credentials, attempt, hammering) {
+                    Some(e) => e,
+                    None => {
+                        // 4 桶全封或无支持当前 API 的端点：避让并尝试其它账号
+                        let endpoints: Vec<EndpointName> = self
+                            .api_endpoints(&ctx.credentials)
+                            .iter()
+                            .map(|e| e.name)
+                            .collect();
+                        let ids = endpoints
+                            .iter()
+                            .map(|n| n.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        tracing::info!(
+                            "[ENDPOINT] credential={} 端点全封（{}），避让并尝试其它账号",
+                            cred_id,
+                            ids
+                        );
+                        push_unique(&mut throttled_in_request, cred_id);
+                        push_unique(&mut upstream_throttled, cred_id);
+                        throttled = true;
+                        let err = anyhow::anyhow!(
+                            "All endpoints throttled for credential {} (tried: [{}])",
+                            cred_id,
+                            ids
+                        );
+                        if hammering {
+                            hammer_pin = None;
+                            local_failures += 1;
+                            if local_failures >= effective_pool.max(1) {
+                                return Err(err);
+                            }
                         }
+                        last_error = Some(err);
+                        // 所有候选账号都已端点全封时，下一轮只能重回已限流账号，届时先退避等桶解封
+                        continue;
                     }
-                    last_error = Some(err);
-                    // 所有候选账号都已端点全封时，下一轮只能重回已限流账号，届时先退避等桶解封
-                    continue;
-                }
-            };
+                };
             tracing::debug!(
                 "[ENDPOINT] credential={} attempt={} selected={:?} host={}",
                 cred_id,
@@ -609,8 +609,8 @@ impl KiroProvider {
                 let can_switch = !small_pool && !throttled_in_request.contains(&cred_id);
                 let reserved = match self.reserve_credential(cred_id, None).await {
                     Err(_) if !can_switch => {
-                        let deadline =
-                            *queue_deadline.get_or_insert_with(|| Instant::now() + LOCAL_LIMIT_QUEUE);
+                        let deadline = *queue_deadline
+                            .get_or_insert_with(|| Instant::now() + LOCAL_LIMIT_QUEUE);
                         self.reserve_credential(cred_id, Some(deadline)).await
                     }
                     reserved => reserved,
@@ -920,7 +920,8 @@ impl KiroProvider {
                 {
                     tracing::warn!(
                         credential_id = cred_id,
-                        elapsed_secs = format_args!("{:.1}", pin.started_at.elapsed().as_secs_f64()),
+                        elapsed_secs =
+                            format_args!("{:.1}", pin.started_at.elapsed().as_secs_f64()),
                         "强制灌号遇上游 {} 超时（{:.1}s >= {}s），切换下一账号",
                         status,
                         pin.started_at.elapsed().as_secs_f64(),

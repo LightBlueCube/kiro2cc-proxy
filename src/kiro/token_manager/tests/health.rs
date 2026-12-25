@@ -687,7 +687,10 @@ mod tests {
         cooling_wait(&m).await;
 
         m.set_hammer_mode(Some(true), None);
-        assert!(!m.ignore_health(), "开启强灌不篡改独立的 ignore_health 开关");
+        assert!(
+            !m.ignore_health(),
+            "开启强灌不篡改独立的 ignore_health 开关"
+        );
         assert!(m.acquire_context(None).await.is_ok());
 
         m.set_hammer_mode(Some(false), None);
