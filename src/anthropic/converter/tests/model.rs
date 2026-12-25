@@ -1,11 +1,12 @@
 //! converter 测试（自 tests.rs 拆分，纯代码搬移）
 #![cfg(test)]
 
-use super::super::model::map_model;
+use super::super::model::{map_model, map_model_with};
 #[allow(unused_imports)]
 use crate::anthropic::types::ContentBlock as _;
 #[allow(unused_imports)]
 use crate::kiro::model::requests::conversation::Message;
+use crate::model::live_models::LiveModels;
 
 #[test]
 fn test_map_model_sonnet() {
@@ -135,7 +136,6 @@ fn test_map_model_builtin_rules_unaffected() {
     // 内置规则优先级不变
     assert_eq!(map_model("claude-sonnet-4-5").unwrap(), "claude-sonnet-4.5");
     assert_eq!(map_model("gpt-5.6-sol").unwrap(), "gpt-5.6-sol");
-    assert_eq!(map_model("glm-4.6").unwrap(), "glm-5");
 }
 
 #[test]
@@ -146,12 +146,91 @@ fn test_map_model_gpt_5_6_variants() {
     assert_eq!(map_model("gpt-5.6").unwrap(), "gpt-5.6-sol");
 }
 
+fn live(ids: &[&str]) -> LiveModels {
+    LiveModels::new(ids.iter().map(|id| id.to_string()).collect())
+}
+
+fn third_party_catalog() -> LiveModels {
+    live(&[
+        "auto",
+        "claude-sonnet-5.5",
+        "deepseek-3.2",
+        "glm-4.7",
+        "glm-5",
+        "kimi-k3",
+        "minimax-m2.1",
+        "minimax-m2.5",
+        "qwen3-coder-next",
+    ])
+}
+
 #[test]
 fn test_map_model_kimi_k3() {
     // kimi-k3（上游 2026-10-16 新增）：含 -thinking 后缀与空格别名均归一到 kimi-k3
-    assert_eq!(map_model("kimi-k3").unwrap(), "kimi-k3");
-    assert_eq!(map_model("kimi-k3-thinking").unwrap(), "kimi-k3");
-    assert_eq!(map_model("Kimi K3").unwrap(), "kimi-k3");
+    let catalog = third_party_catalog();
+    assert_eq!(map_model_with("kimi-k3", &catalog).unwrap(), "kimi-k3");
+    assert_eq!(
+        map_model_with("kimi-k3-thinking", &catalog).unwrap(),
+        "kimi-k3"
+    );
+    assert_eq!(map_model_with("Kimi K3", &catalog).unwrap(), "kimi-k3");
+}
+
+#[test]
+fn test_map_model_third_party_uses_live_catalog() {
+    let catalog = third_party_catalog();
+    for (requested, expected) in [
+        // 名字与上游 ID 相同
+        ("minimax-m2.1", "minimax-m2.1"),
+        ("GLM-5-thinking", "glm-5"),
+        // 没有同名上游 ID：取该家族在目录里最新的一个
+        ("glm-4.6", "glm-5"),
+        ("zai-org/glm-4.5", "glm-5"),
+        ("deepseek-v3.2", "deepseek-3.2"),
+        ("qwen3-coder", "qwen3-coder-next"),
+        ("minimax", "minimax-m2.5"),
+    ] {
+        assert_eq!(
+            map_model_with(requested, &catalog).as_deref(),
+            Some(expected),
+            "{requested}"
+        );
+    }
+}
+
+#[test]
+fn test_map_model_new_third_party_model_needs_no_code_change() {
+    // 上游新增 glm-6：旧名字自动指向它，不用改代码
+    let mut ids = vec!["glm-5", "glm-6"];
+    ids.push("kimi-k3");
+    let catalog = live(&ids);
+    assert_eq!(map_model_with("glm-4.6", &catalog).unwrap(), "glm-6");
+}
+
+#[test]
+fn test_map_model_third_party_without_catalog_entry_is_passed_through() {
+    let catalog = third_party_catalog();
+    assert_eq!(
+        map_model_with("mistral-large", &catalog).unwrap(),
+        "mistral-large"
+    );
+    // 目录还没发布时同样透传，由上游判断
+    assert_eq!(
+        map_model_with("glm-4.6", &LiveModels::default()).unwrap(),
+        "glm-4.6"
+    );
+}
+
+#[test]
+fn test_map_model_catalog_does_not_capture_unparsed_claude_or_gpt_names() {
+    let catalog = third_party_catalog();
+    // 无法识别的 claude 名字不能被目录里的 claude 模型吞掉
+    assert_eq!(
+        map_model_with("claude-sonnet-4-5-preview", &catalog).unwrap(),
+        "claude-sonnet-4-5-preview"
+    );
+    assert_eq!(map_model_with("auto", &catalog).unwrap(), "auto");
+    assert_eq!(map_model_with("gpt-5.6", &catalog).unwrap(), "gpt-5.6-sol");
 }
 
 #[test]

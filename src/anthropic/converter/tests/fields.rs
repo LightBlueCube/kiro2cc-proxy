@@ -470,6 +470,30 @@ fn test_additional_fields_skipped_for_unsupported_third_party_models() {
     );
 }
 
+#[test]
+fn test_additional_fields_skipped_defaults_to_skip_for_new_third_party_models() {
+    use super::super::thinking::additional_fields_skipped;
+
+    // 新增的第三方模型不用改名单：默认跳过
+    for model in ["deepseek-4", "glm-6", "kimi-k4", "grok-5"] {
+        assert!(additional_fields_skipped(model), "{model} 应默认跳过");
+    }
+
+    // 自家模型（Claude 非 4.5 代际、GPT、auto）不受影响
+    for model in [
+        "claude-sonnet-5.5",
+        "claude-opus-5.6",
+        "claude-sonnet-5.6",
+        "gpt-5.6-sol",
+        "auto",
+    ] {
+        assert!(!additional_fields_skipped(model), "{model} 不应跳过");
+    }
+
+    // 4.5 代际仍然跳过
+    assert!(additional_fields_skipped("claude-haiku-4.5"));
+}
+
 fn wire_record_request(
     model: &str,
     system: Option<&str>,

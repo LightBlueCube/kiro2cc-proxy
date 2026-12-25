@@ -11,6 +11,7 @@
 use super::super::catalog::{CatalogRefresh, EnabledAccount, ModelCatalogSnapshot};
 use super::super::types::MultiTokenManager;
 use crate::kiro::model::available_models::AvailableModelsResponse;
+use crate::model::live_models::{self, LiveModels};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,16 +19,47 @@ use std::time::{Duration, Instant};
 /// 调用方为等待目录刷新最多阻塞的时长
 pub(crate) const MODEL_CATALOG_MAX_WAIT: Duration = Duration::from_secs(15);
 
+/// 后台任务检查目录是否过期的间隔；只有过期的账号才会真正发起拉取
+const MODEL_CATALOG_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// 发布目录里的模型 ID。目录为空时保留上一次发布的结果：
+/// 暂时没有可用账号不应让模型名解析丢掉已知的上游模型
+fn publish_live_models(snapshot: &ModelCatalogSnapshot) {
+    if snapshot.models.is_empty() {
+        return;
+    }
+    let ids = snapshot
+        .models
+        .iter()
+        .map(|model| model.info.model_id.clone())
+        .collect();
+    live_models::publish(LiveModels::new(ids));
+}
+
 impl MultiTokenManager {
     /// 已启用账号的模型并集（含每个模型被哪些账号支持）
     ///
-    /// 先按 `refresh` 刷新需要刷新的账号，再返回当前目录。
+    /// 先按 `refresh` 刷新需要刷新的账号，再返回当前目录，并把模型 ID 发布给模型名解析。
     /// 没有任何账号拉取成功过时，`models` 为空。
     pub async fn model_catalog(self: &Arc<Self>, refresh: CatalogRefresh) -> ModelCatalogSnapshot {
-        self.model_catalog_with(refresh, MODEL_CATALOG_MAX_WAIT, |manager, id| async move {
-            manager.list_available_models_for(id).await
-        })
-        .await
+        let snapshot = self
+            .model_catalog_with(refresh, MODEL_CATALOG_MAX_WAIT, |manager, id| async move {
+                manager.list_available_models_for(id).await
+            })
+            .await;
+        publish_live_models(&snapshot);
+        snapshot
+    }
+
+    /// 启动后台任务，定期刷新模型目录并发布给模型名解析（启动后立即刷新一次）
+    pub fn spawn_model_catalog_sync(self: &Arc<Self>) {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                manager.model_catalog(CatalogRefresh::IfStale).await;
+                tokio::time::sleep(MODEL_CATALOG_SYNC_INTERVAL).await;
+            }
+        });
     }
 
     /// `model_catalog` 的可注入实现（拉取动作与最长等待时间可替换，便于测试）

@@ -7,14 +7,21 @@ pub(crate) fn is_gpt_model(model_id: &str) -> bool {
     model_id.to_ascii_lowercase().starts_with("gpt-")
 }
 
+/// 自家模型的名字前缀（Claude 系、GPT 系）；其余模型视为第三方
+const FIRST_PARTY_MODEL_PREFIXES: [&str; 2] = ["claude-", "gpt-"];
+/// 不属于任何厂商的路由伪模型
+const AUTO_MODEL_ID: &str = "auto";
+/// 实测支持该字段的第三方模型（对照组）
+const THIRD_PARTY_MODELS_SUPPORTING_FIELDS: [&str; 1] = ["minimax-m2.1"];
+
 /// `additionalModelRequestFields` 结构化字段的整体跳过谓词（单一来源）。
 ///
 /// 命中任一条件即整体跳过该字段：
 /// 1. "4.5" 代际（sonnet/opus/haiku）——Kiro 后端拒绝该字段；
 /// 2. 第三方非 Claude 模型——qwen3-coder-next / glm-5 / deepseek-3.2 /
 ///    minimax-m2.5（实测 400 "additionalModelRequestFields is not
-///    supported for this model"，2026-10-03）与 kimi-k3（2026-10-16 新增，
-///    未经逐模型实测，按惯例并入）；minimax-m2.1 为对照组，不跳过。
+///    supported for this model"，2026-10-03）。kimi-k3 等后续新增模型没有逐个实测，
+///    按此惯例默认跳过，新模型不用再改名单；minimax-m2.1 为对照组，不跳过。
 ///
 /// GPT 系不在此列：已改为发送 `reasoning.effort` 独立结构（见 `fields.rs`）。
 pub(crate) fn additional_fields_skipped(model_id: &str) -> bool {
@@ -22,16 +29,14 @@ pub(crate) fn additional_fields_skipped(model_id: &str) -> bool {
     if model_id.ends_with("4.5") {
         return true;
     }
-    // 第三方非 Claude 模型（2026-10-03 实测）：qwen3-coder-next / glm-5 /
-    // deepseek-3.2 / minimax-m2.5 携带 additionalModelRequestFields 均被
-    // Kiro 后端以 400 "additionalModelRequestFields is not supported for
-    // this model" 拒绝；minimax-m2.1 实测可正常携带（对照组 200 OK），
-    // 故 m2.1 不在跳过之列。kimi-k3（2026-10-16 上游新增）未经逐模型实测，
-    // 按第三方模型惯例并入跳过名单。
-    matches!(
-        model_id,
-        "qwen3-coder-next" | "glm-5" | "deepseek-3.2" | "minimax-m2.5" | "kimi-k3"
-    )
+
+    let lower = model_id.to_ascii_lowercase();
+    let is_first_party = lower == AUTO_MODEL_ID
+        || FIRST_PARTY_MODEL_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix));
+    let supports_fields = THIRD_PARTY_MODELS_SUPPORTING_FIELDS.contains(&lower.as_str());
+    !is_first_party && !supports_fields
 }
 
 /// 判断是否为 `gpt-5.6-luna`。

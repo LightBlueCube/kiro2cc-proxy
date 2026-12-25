@@ -6,6 +6,7 @@ pub mod arg;
 pub mod config;
 pub mod failure_log;
 pub mod geo;
+pub mod live_models;
 pub mod model_id;
 pub mod rpm;
 pub mod throttle_log;
