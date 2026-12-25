@@ -299,6 +299,10 @@ func TestRenameAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := st.RemoveAccount(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing id = %v, want ErrNotFound", err)
+	}
+
 	// Removing the account afterwards must still keep the renamed display name
 	// on historical requests, key_quota, flagged prompts, and upstream calls.
 	if err := st.RemoveAccount(ctx, "id-1"); err != nil {

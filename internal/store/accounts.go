@@ -79,26 +79,18 @@ func (s *Store) AddAccount(ctx context.Context, a Account) error {
 	return uniqueErr(err)
 }
 
+// RenameAccount only touches the accounts row: every read of requests,
+// key_quota, flagged_prompts, and upstream_calls already resolves the
+// live display name by joining accounts on id, falling back to their own
+// stored account_name only once the account is gone (see RemoveAccount).
+// Propagating the new name into those tables here would mean rewriting
+// every historical row the account ever touched on every rename.
 func (s *Store) RenameAccount(ctx context.Context, id, newName string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	res, err := tx.ExecContext(ctx, `UPDATE accounts SET name = ? WHERE id = ?`, newName, id)
+	res, err := s.db.ExecContext(ctx, `UPDATE accounts SET name = ? WHERE id = ?`, newName, id)
 	if err != nil {
 		return uniqueErr(err)
 	}
-	if err := affected(res, nil); err != nil {
-		return err
-	}
-	for _, table := range []string{"requests", "key_quota", "flagged_prompts", "upstream_calls"} {
-		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET account_name = ? WHERE account = ?`, newName, id); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	return affected(res, nil)
 }
 
 func (s *Store) SetAccountProxy(ctx context.Context, id, proxy string) error {
@@ -121,7 +113,32 @@ func (s *Store) SetAccountPaused(ctx context.Context, id string, paused bool, re
 }
 
 func (s *Store) RemoveAccount(ctx context.Context, id string) error {
-	return affected(s.db.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, id))
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var name string
+	err = tx.QueryRowContext(ctx, `SELECT name FROM accounts WHERE id = ?`, id).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	// The account's rows are about to lose their only live source of a
+	// display name, so freeze its final name into them now; this is the
+	// one point account_name actually needs to catch up (see RenameAccount).
+	for _, table := range []string{"requests", "key_quota", "flagged_prompts", "upstream_calls"} {
+		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET account_name = ? WHERE account = ?`, name, id); err != nil {
+			return err
+		}
+	}
+	if err := affected(tx.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, id)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Key is an API key, stored as its hash.
