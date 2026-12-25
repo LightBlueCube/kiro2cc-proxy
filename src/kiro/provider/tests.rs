@@ -835,6 +835,17 @@ mod tests {
         format!("http://{addr}/v1/responses")
     }
 
+    /// 暂停时钟在等待真实 socket 时会直接跳到下一个定时器（可能是几百秒后的请求超时）。
+    /// 常驻一个短定时器，把每次跳变限制在它的周期内。
+    fn limit_paused_clock_jumps() {
+        const MAX_CLOCK_JUMP: std::time::Duration = std::time::Duration::from_millis(10);
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(MAX_CLOCK_JUMP).await;
+            }
+        });
+    }
+
     fn create_hammer_provider(
         mut config: Config,
         creds: Vec<KiroCredentials>,
@@ -857,8 +868,9 @@ mod tests {
         (provider, tm, throttle_log)
     }
 
-    #[tokio::test]
-    async fn test_hammer_mode_retries_429_without_delay_limit_or_cooldown() {
+    #[tokio::test(start_paused = true)]
+    async fn test_hammer_mode_ignores_retry_limit_and_cooldown_but_keeps_delay() {
+        limit_paused_clock_jumps();
         let seen_tokens = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
         let seen_attempts = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
         let tokens_cb = Arc::clone(&seen_tokens);
@@ -894,18 +906,20 @@ mod tests {
             vec![hammer_cred(1, "tok-1"), hammer_cred(2, "tok-2")],
             url,
         );
-        tm.set_hammer_mode(Some(true), Some(15));
+        tm.set_hammer_mode(Some(true), Some(600));
 
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let resp = provider
             .call_api_with_retry(&hammer_request_body(), false, false, &[])
             .await
             .unwrap();
 
         assert_eq!(resp.credential_id, 1);
+        // 10 次限流退避：2 秒、3 秒，之后封顶 4 秒 ×8，合计 37 秒（另加前两次的抖动）
+        let expected_total = std::time::Duration::from_secs(37)..std::time::Duration::from_secs(45);
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "零延迟重试 11 次应在 2s 内完成，实际 {:?}",
+            expected_total.contains(&started.elapsed()),
+            "每次重回限流账号都应退避且单次不超过 4 秒，实际总耗时 {:?}",
             started.elapsed()
         );
         let tokens = seen_tokens.lock().clone();
@@ -928,8 +942,43 @@ mod tests {
         assert_eq!(throttle_log.get_paged(1, 1, 50).total, 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn test_hammer_mode_does_not_stack_backoffs_on_throttled_account() {
+        limit_paused_clock_jumps();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+
+        // 一次 429 之后连续 8 次 503
+        let url = spawn_mock_upstream(move |_| {
+            match hits_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                0 => (http::StatusCode::TOO_MANY_REQUESTS, "throttled".to_string()),
+                1..=8 => (http::StatusCode::SERVICE_UNAVAILABLE, "busy".to_string()),
+                _ => (http::StatusCode::OK, "ok".to_string()),
+            }
+        })
+        .await;
+
+        let (provider, tm, _) =
+            create_hammer_provider(Config::default(), vec![hammer_cred(1, "tok-1")], url);
+        tm.set_hammer_mode(Some(true), Some(600));
+
+        let started = tokio::time::Instant::now();
+        provider
+            .call_api_with_retry(&hammer_request_body(), false, false, &[])
+            .await
+            .unwrap();
+
+        // 只等限流退避约 33 秒；叠加瞬态退避会超过 50 秒
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(40),
+            "实际总耗时 {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_hammer_mode_switches_account_after_timeout_and_loops() {
+        limit_paused_clock_jumps();
         let seen_tokens = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
         let saw_second = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let tokens_cb = Arc::clone(&seen_tokens);
@@ -1023,8 +1072,9 @@ mod tests {
         assert!(err.is_err());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_hammer_mode_stops_when_disabled_mid_flight() {
+        limit_paused_clock_jumps();
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hits_cb = Arc::clone(&hits);
         let tm_holder: Arc<parking_lot::Mutex<Option<Arc<MultiTokenManager>>>> =

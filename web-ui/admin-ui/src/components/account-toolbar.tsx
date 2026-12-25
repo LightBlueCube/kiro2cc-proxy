@@ -112,7 +112,7 @@ export function AccountToolbar({
           tone="warn"
         />
       </div>
-      {/* 开启后单号 429 零延迟持续重试，超过设定秒数切下一账号：开关周围换警示底色 */}
+      {/* 开启后单号 429 持续重试，超过设定秒数切下一账号：开关周围换警示底色 */}
       <div
         title={t('credentials.hammerModeHint')}
         className={`flex h-[31px] shrink-0 items-center gap-2 rounded-[7px] border px-2.5 transition-colors ${
