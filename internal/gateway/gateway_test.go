@@ -1040,6 +1040,26 @@ func TestRefuseLowToolCount(t *testing.T) {
 	}
 }
 
+// TestToolCountCheckedBeforeSystemPrompt: a request tripping both checks
+// must hear about its tool count, not its system prompt. Otherwise a
+// client would chase a system-prompt fix that a different provider makes
+// moot anyway.
+func TestToolCountCheckedBeforeSystemPrompt(t *testing.T) {
+	h := newHarness(t, 1, nil)
+	ctx := context.Background()
+	harnessDefault := []conv.Message{
+		{Role: conv.RoleSystem, Text: "You are opencode, an interactive CLI tool that helps users with software engineering tasks."},
+		user("hello"),
+	}
+
+	h.gw.SetMinTools(4, true)
+	h.gw.SetHarnessPrompts([]sysprompt.Signature{{Name: "OpenCode", Phrases: []string{"You are opencode,"}}}, true)
+	refused := h.complete(ctx, "alice", conv.Request{Model: "gemini-3.8-flash", Messages: harnessDefault, Tools: []conv.ToolSpec{readTool}})
+	if refused.err == nil || !strings.Contains(refused.err.Message, "different provider or model") || strings.Contains(refused.err.Message, "OpenCode") {
+		t.Fatalf("err = %+v, want the tool-count refusal, not the system-prompt one", refused.err)
+	}
+}
+
 func TestSystemMessagePlacement(t *testing.T) {
 	h := newHarness(t, 1, nil)
 	ctx := context.Background()

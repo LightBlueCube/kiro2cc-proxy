@@ -472,10 +472,13 @@ func (g *Gateway) serve(ctx context.Context, caller conv.Caller, req conv.Reques
 	if err := validate(req, t); err != nil {
 		return err
 	}
-	if err := g.checkSystemPrompt(t); err != nil {
+	// Ahead of checkSystemPrompt: a low tool count already tells the client
+	// to route this role elsewhere, so it should not first have to chase a
+	// system-prompt match that a different provider makes moot anyway.
+	if err := g.checkToolCount(req); err != nil {
 		return err
 	}
-	if err := g.checkToolCount(req); err != nil {
+	if err := g.checkSystemPrompt(t); err != nil {
 		return err
 	}
 	if err := g.checkFlaggedPrompt(t); err != nil {
