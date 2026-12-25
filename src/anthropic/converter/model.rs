@@ -1,80 +1,23 @@
 // Copyright (c) 2026 Harllan He. Licensed under MIT.
 //! Anthropic 模型名 → Kiro 模型 ID 映射
 
-/// 判断模型名是否属于 haiku 5.5（5.5 代际）。
-///
-/// 单一真源：`map_model`、`model_max_output_tokens`、`get_model_pricing`
-/// 三处共用（三者入参均为客户端原始模型名），避免判定口径漂移导致
-/// 「映射到 5.5 但按 4.5 定价」的错配。
-///
-/// 先把 `.` / 空格归一为 `-` 再匹配版本号，覆盖全部分隔符变体
-/// （与 opus 分支的 `opus-5` / `opus.5` / `opus 5` 惯例一致）：
-/// `haiku-5.5` / `haiku-5-5` / `haiku.5.5` / `haiku.5-5` / `haiku 5.5` 等；
-/// 同时不误命中 `claude-haiku-5.0` / `5.6` / `50`（原先只判主版本前缀会命中）。
-pub(crate) fn is_haiku_55(model_lower: &str) -> bool {
-    model_lower.replace(['.', ' '], "-").contains("haiku-5-5")
-}
+use crate::model::model_id::ClaudeModel;
 
 /// 模型映射：将 Anthropic 模型名映射到 Kiro 模型 ID
 ///
-/// 按照用户要求：
-/// - sonnet 5.5/5-5 → claude-sonnet-5.5
-/// - sonnet 4.6/4-6 → claude-sonnet-4.6
-/// - 其他 sonnet → claude-sonnet-4.5
-/// - opus 5.5/5-5 → claude-opus-5.5
-/// - opus 5/5 → claude-opus-5
-/// - opus 4.5/4-5 → claude-opus-4.5
-/// - 其他 opus → claude-opus-4.6
-/// - haiku 5.5/5-5 → claude-haiku-5.5
-/// - 其他 haiku → claude-haiku-4.5
+/// - Claude 模型名按「家族 + 版本号」解析为规范 ID（如 `claude-sonnet-5-6` → `claude-sonnet-5.6`），
+///   新代际无需改代码。上游没有的版本不会被改写成别的版本，由上游明确报错。
+/// - 已退役代际（3.x、opus 4 / 4.1、haiku 4）和不带版本号的名字落到仍在服务的同家族模型，
+///   见 `model_id::RETIRED_GENERATIONS`。
+/// - 其他模型按下方关键词规则映射，未命中的剥离 `-thinking` 后透传。
 pub fn map_model(model: &str) -> Option<String> {
+    if let Some(claude) = ClaudeModel::parse(model) {
+        return Some(claude.upstream_id());
+    }
+
     let model_lower = model.to_lowercase();
 
-    if model_lower.contains("sonnet") {
-        if model_lower.contains("5.5") || model_lower.contains("5-5") {
-            // claude-sonnet-5.5：5.5 代际，Max Output 64K（档位沿用 5 代）
-            Some("claude-sonnet-5.5".to_string())
-        } else if model_lower.contains("4-6") || model_lower.contains("4.6") {
-            Some("claude-sonnet-4.6".to_string())
-        } else if model_lower.contains("sonnet-5") || model_lower.contains("sonnet.5") {
-            Some("claude-sonnet-5".to_string())
-        } else if model_lower.contains("4-5") || model_lower.contains("4.5") {
-            Some("claude-sonnet-4.5".to_string())
-        } else if model_lower.contains("sonnet-4") || model_lower.contains("sonnet.4") {
-            // claude-sonnet-4 / claude-sonnet-4-20250514 等，精确匹配 sonnet-4 前缀
-            Some("claude-sonnet-4".to_string())
-        } else {
-            Some("claude-sonnet-4.5".to_string())
-        }
-    } else if model_lower.contains("fable") {
-        Some("claude-fable-5".to_string())
-    } else if model_lower.contains("opus") {
-        if model_lower.contains("5.5") || model_lower.contains("5-5") {
-            // claude-opus-5.5：5.5 代际，Max Input 1M / Max Output 128K（档位沿用 5 代）
-            Some("claude-opus-5.5".to_string())
-        } else if model_lower.contains("opus-5")
-            || model_lower.contains("opus.5")
-            || model_lower.contains("opus 5")
-        {
-            // claude-opus-5: Max Input 1M, Max Output 128K, Rate 2.2 Credit（与 4.7/4.8 同档）
-            Some("claude-opus-5".to_string())
-        } else if model_lower.contains("4-5") || model_lower.contains("4.5") {
-            Some("claude-opus-4.5".to_string())
-        } else if model_lower.contains("4-8") || model_lower.contains("4.8") {
-            Some("claude-opus-4.8".to_string())
-        } else if model_lower.contains("4-7") || model_lower.contains("4.7") {
-            Some("claude-opus-4.7".to_string())
-        } else {
-            Some("claude-opus-4.6".to_string())
-        }
-    } else if model_lower.contains("haiku") {
-        if is_haiku_55(&model_lower) {
-            // claude-haiku-5.5：5.5 代际，Max Input 1M / Max Output 128K
-            Some("claude-haiku-5.5".to_string())
-        } else {
-            Some("claude-haiku-4.5".to_string())
-        }
-    } else if model_lower == "auto" {
+    if model_lower == "auto" {
         Some("auto".to_string())
     } else if model_lower.contains("deepseek") {
         Some("deepseek-3.2".to_string())

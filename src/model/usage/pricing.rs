@@ -1,4 +1,11 @@
 //! 模型定价与费用估算：每百万 tokens 美元定价、credits/USD 换算率、单次请求费用。
+use crate::model::model_id::{
+    ClaudeModel, FAMILY_FABLE, FAMILY_HAIKU, FAMILY_OPUS, FAMILY_SONNET, Generation,
+};
+
+/// 已按实测标定计费曲线与定价的 5.5 代际
+const GENERATION_5_5: Generation = (5, 5);
+
 /// 模型定价（每百万 tokens，美元）
 /// 使用 200K context 标准定价
 pub(crate) struct ModelPricing {
@@ -8,11 +15,12 @@ pub(crate) struct ModelPricing {
 
 /// 判断模型名是否属于 haiku 5.5（5.5 代际）。
 ///
-/// 与 `crate::anthropic::converter::model::is_haiku_55` 保持同一判定口径
-/// （同一模型族在映射层与定价层必须一致，否则会出现「映射到 5.5 但按 4.5 计价」）。
-/// 不跨层引用是为避免 `model` 层反向依赖 `anthropic` 层。
-fn is_haiku_55(model_lower: &str) -> bool {
-    model_lower.replace(['.', ' '], "-").contains("haiku-5-5")
+/// 与请求映射共用 `ClaudeModel` 的解析，保证同一模型在映射层与定价层的判定一致，
+/// 不会出现「映射到 5.5 但按 4.5 计价」。
+fn is_haiku_55(model: &str) -> bool {
+    ClaudeModel::parse(model).is_some_and(|claude| {
+        claude.family() == FAMILY_HAIKU && claude.is_generation(GENERATION_5_5)
+    })
 }
 
 /// Haiku 5.5 长上下文阈值（tokens）。
@@ -128,72 +136,70 @@ const OPUS_PRICING: ModelPricing = ModelPricing {
     output_per_mtok: 25.0,
 };
 
-/// 根据模型名获取定价
-pub(crate) fn get_model_pricing(model: &str) -> ModelPricing {
-    pricing_of_lower(&model.to_lowercase())
-}
+/// Haiku 5.5: $0.10 / $0.50（≤100K 低档，官方称覆盖约 90% 请求量）。
+/// >100K 的高档由 calculate_cost 按整档跳价处理（`get_model_pricing` 不持有 token 数）。
+const HAIKU_55_PRICING: ModelPricing = ModelPricing {
+    input_per_mtok: 0.10,
+    output_per_mtok: 0.50,
+};
 
-fn pricing_of_lower(model_lower: &str) -> ModelPricing {
-    if model_lower.contains("opus") {
-        OPUS_PRICING
-    } else if is_haiku_55(model_lower) {
-        // Haiku 5.5: $0.10 / $0.50（≤100K 低档，官方称覆盖约 90% 请求量）。
-        // >100K 的高档由 calculate_cost 按整档跳价处理（本函数不持有 token 数）。
-        ModelPricing {
-            input_per_mtok: 0.10,
-            output_per_mtok: 0.50,
+/// Haiku 4.5 及更早: $1 / $5
+const HAIKU_PRICING: ModelPricing = ModelPricing {
+    input_per_mtok: 1.0,
+    output_per_mtok: 5.0,
+};
+
+/// Sonnet 各代际及未知模型: $3 / $15
+/// claude-sonnet-5 Rate = 1.3 Credit，与 sonnet-4.x 同档，定价一致
+const STANDARD_PRICING: ModelPricing = ModelPricing {
+    input_per_mtok: 3.0,
+    output_per_mtok: 15.0,
+};
+
+/// 根据模型名获取定价
+///
+/// 按家族取默认档，新版本自动沿用；只有已实测不同价的代际（haiku 5.5）单独列出。
+pub(crate) fn get_model_pricing(model: &str) -> ModelPricing {
+    match ClaudeModel::parse(model) {
+        Some(claude) if claude.family() == FAMILY_OPUS => OPUS_PRICING,
+        Some(claude) if claude.family() == FAMILY_HAIKU => {
+            if claude.is_generation(GENERATION_5_5) {
+                HAIKU_55_PRICING
+            } else {
+                HAIKU_PRICING
+            }
         }
-    } else if model_lower.contains("haiku") {
-        // Haiku 4.5: $1 / $5
-        ModelPricing {
-            input_per_mtok: 1.0,
-            output_per_mtok: 5.0,
-        }
-    } else {
-        // Sonnet 4 / sonnet-5 / haiku: $3 / $15
-        // claude-sonnet-5 Rate = 1.3 Credit，与 sonnet-4.x 同档，定价一致
-        ModelPricing {
-            input_per_mtok: 3.0,
-            output_per_mtok: 15.0,
-        }
+        _ => STANDARD_PRICING,
     }
 }
+
+/// 使用旧档换算率的 opus 代际
+const OPUS_LEGACY_K_REF_GENERATIONS: [Generation; 2] = [(4, 5), (4, 6)];
+/// opus 4.5 / 4.6 的 credits/USD 换算率（实测 4.6 ≈ 1.90）
+const K_REF_OPUS_LEGACY: f64 = 1.90;
+/// 其余 opus（4.7、4.8、5 及更新、未知版本）与 fable 的换算率（实测 4.8 ≈ 2.36，5 沿用 4.8 档位）
+const K_REF_OPUS_LATEST: f64 = 2.36;
+/// sonnet / haiku 等的默认换算率（claude-sonnet-5 Rate = 1.3 Credit，与 sonnet-4.5/4.6 同档，实测确认）
+const K_REF_DEFAULT: f64 = 1.43;
 
 /// 平台级 credits/USD 换算率，按模型档位差异化（代理实测 2026-06-25）。
 /// 供 usage 报表 credits_saved（estimated_cost × k_ref - credits_used）使用。
 /// 2026-06-30 重校：按 opus 版本分档，基于实测 d=0.50 缓存折扣反推。
 /// 此处保留历史标定背景；缓存读取反推已改用实测计费曲线（`CreditCurve`），不依赖本值。
-/// 2026-07-25 追加 opus-5 与 4.7/4.8 同档。
 pub(crate) fn get_k_ref(model: &str) -> f64 {
-    k_ref_of_lower(&model.to_lowercase())
-}
-
-fn k_ref_of_lower(m: &str) -> f64 {
-    if m.contains("opus-4-7")
-        || m.contains("opus-4.7")
-        || m.contains("opus-4-8")
-        || m.contains("opus-4.8")
-        || m.contains("opus-5")
-        || m.contains("opus.5")
-    {
-        // opus 4.7/4.8/5 共用同档（实测 4.8 ≈ 2.36，5 沿用 4.8 档位）
-        2.36
-    } else if m.contains("opus-4-5")
-        || m.contains("opus-4.5")
-        || m.contains("opus-4-6")
-        || m.contains("opus-4.6")
-    {
-        // 旧 opus 4.5/4.6（实测 4.6 ≈ 1.90）
-        1.90
-    } else if m.contains("opus") || m.contains("fable") {
-        // 未知 opus / fable 兜底沿用最新档
-        2.36
-    } else if m.contains("sonnet-5") || m.contains("sonnet.5") {
-        // claude-sonnet-5: Rate = 1.3 Credit，与 sonnet-4.5/4.6 同档（实测确认）
-        1.43
-    } else {
-        // sonnet 系列 / haiku（含 haiku 5.5）默认
-        1.43
+    let Some(claude) = ClaudeModel::parse(model) else {
+        return K_REF_DEFAULT;
+    };
+    match claude.family() {
+        FAMILY_OPUS
+            if OPUS_LEGACY_K_REF_GENERATIONS
+                .iter()
+                .any(|generation| claude.is_generation(*generation)) =>
+        {
+            K_REF_OPUS_LEGACY
+        }
+        FAMILY_OPUS | FAMILY_FABLE => K_REF_OPUS_LATEST,
+        _ => K_REF_DEFAULT,
     }
 }
 
@@ -207,8 +213,7 @@ fn k_ref_of_lower(m: &str) -> f64 {
 /// 故阈值按净输入判定，与官方「prompt 总长度」口径存在系统性低估，
 /// 带长缓存前缀的会话可能被判入低档。
 pub(crate) fn calculate_cost(model: &str, input_tokens: i32, output_tokens: i32) -> f64 {
-    let model_lower = model.to_lowercase();
-    let pricing = if is_haiku_55(&model_lower) && input_tokens > HAIKU_55_LONG_CONTEXT_THRESHOLD {
+    let pricing = if is_haiku_55(model) && input_tokens > HAIKU_55_LONG_CONTEXT_THRESHOLD {
         ModelPricing {
             input_per_mtok: 0.50,
             output_per_mtok: 2.50,
@@ -250,22 +255,22 @@ pub(crate) struct ReplayedReasoning {
 ///
 /// haiku 5.5 在跳档区间内返回两档，其余情况恰好一条。
 fn credit_curves(model: &str, input_tokens: i32) -> &'static [CreditCurve] {
-    let model_lower = model.to_lowercase();
-    let normalized = model_lower.replace(['.', ' '], "-");
-    if normalized.contains("opus-5-5") {
-        std::slice::from_ref(&OPUS_55_CURVE)
-    } else if normalized.contains("sonnet-5-5") {
-        std::slice::from_ref(&SONNET_55_CURVE)
-    } else if is_haiku_55(&model_lower) {
-        if input_tokens < HAIKU_55_LONG_CONTEXT_LOCAL_RANGE.start {
+    let Some(claude) =
+        ClaudeModel::parse(model).filter(|claude| claude.is_generation(GENERATION_5_5))
+    else {
+        return &[];
+    };
+    match claude.family() {
+        FAMILY_OPUS => std::slice::from_ref(&OPUS_55_CURVE),
+        FAMILY_SONNET => std::slice::from_ref(&SONNET_55_CURVE),
+        FAMILY_HAIKU if input_tokens < HAIKU_55_LONG_CONTEXT_LOCAL_RANGE.start => {
             &HAIKU_55_CURVES[..1]
-        } else if input_tokens >= HAIKU_55_LONG_CONTEXT_LOCAL_RANGE.end {
-            &HAIKU_55_CURVES[1..]
-        } else {
-            &HAIKU_55_CURVES
         }
-    } else {
-        &[]
+        FAMILY_HAIKU if input_tokens >= HAIKU_55_LONG_CONTEXT_LOCAL_RANGE.end => {
+            &HAIKU_55_CURVES[1..]
+        }
+        FAMILY_HAIKU => &HAIKU_55_CURVES,
+        _ => &[],
     }
 }
 

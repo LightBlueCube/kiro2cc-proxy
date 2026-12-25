@@ -7,6 +7,7 @@ use crate::anthropic::types::{
     CountTokensRequest, CountTokensResponse, ErrorResponse, MessagesRequest, OutputConfig, Thinking,
 };
 
+use crate::model::model_id::{ClaudeModel, FAMILY_OPUS, Generation};
 use crate::model::rpm::{InFlightGuard, LimitFull, LocalLimits, RpmTracker};
 use crate::token;
 use axum::{
@@ -22,6 +23,9 @@ const API_KEY_QUEUE: Duration = Duration::from_secs(10);
 
 /// 并发满时建议客户端的重试间隔（秒）：何时有在途请求结束无从预知，与上游限流的 429 一致
 const CONCURRENCY_RETRY_AFTER_SECS: u64 = 5;
+
+/// opus 从该版本起使用 adaptive thinking
+const OPUS_ADAPTIVE_THINKING_FROM: Generation = (4, 6);
 
 /// 请求准入：计入全局与本 Key 的 RPM、并发（未启用监控时返回 `Ok(None)`）
 ///
@@ -200,16 +204,9 @@ pub(crate) fn override_thinking_from_model_name(payload: &mut MessagesRequest) {
         return;
     }
 
-    let is_opus_adaptive = model_lower.contains("opus")
-        && (model_lower.contains("4-6")
-            || model_lower.contains("4.6")
-            || model_lower.contains("4-7")
-            || model_lower.contains("4.7")
-            || model_lower.contains("4-8")
-            || model_lower.contains("4.8")
-            || model_lower.contains("opus-5")
-            || model_lower.contains("opus.5")
-            || model_lower.contains("opus 5"));
+    let is_opus_adaptive = ClaudeModel::parse(&model_lower).is_some_and(|claude| {
+        claude.family() == FAMILY_OPUS && claude.is_at_least(OPUS_ADAPTIVE_THINKING_FROM)
+    });
 
     let thinking_type = if is_opus_adaptive {
         "adaptive"
@@ -520,6 +517,51 @@ mod tests {
         assert!(sse.contains("\"model\":\"claude-opus-5-5\""));
         assert!(!sse.contains("\"suggestion\""));
         assert!(!sse.contains("\"output_tokens\":1"));
+    }
+
+    fn thinking_type_after_override(model: &str) -> Option<String> {
+        let mut request = request_with_last_message("user", json!("hi"));
+        request.model = model.to_string();
+        override_thinking_from_model_name(&mut request);
+        request.thinking.map(|thinking| thinking.thinking_type)
+    }
+
+    #[test]
+    fn thinking_suffix_selects_adaptive_for_opus_4_6_and_newer() {
+        for model in [
+            "claude-opus-4-6-thinking",
+            "claude-opus-4-8-thinking",
+            "claude-opus-5-thinking",
+            "claude-opus-5-5-thinking",
+            "claude-opus-5-6-thinking",
+            "claude-opus-6-thinking",
+        ] {
+            assert_eq!(
+                thinking_type_after_override(model).as_deref(),
+                Some("adaptive"),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_suffix_selects_enabled_for_other_models() {
+        for model in [
+            "claude-opus-4-5-thinking",
+            "claude-sonnet-5-6-thinking",
+            "claude-haiku-5-5-thinking",
+        ] {
+            assert_eq!(
+                thinking_type_after_override(model).as_deref(),
+                Some("enabled"),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_name_without_thinking_suffix_keeps_request_thinking() {
+        assert_eq!(thinking_type_after_override("claude-opus-5-6"), None);
     }
 
     fn request_with_last_message(role: &str, content: serde_json::Value) -> MessagesRequest {

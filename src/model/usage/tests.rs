@@ -711,6 +711,20 @@ mod tests {
     }
 
     #[test]
+    fn test_new_generation_inherits_family_pricing_and_k_ref() {
+        // 新版本沿用家族默认档，不需要改代码；每百万 token 输入 + 输出合计
+        let per_mtok = |model: &str| calculate_cost(model, 1_000_000, 1_000_000);
+        assert_eq!(per_mtok("claude-sonnet-5.6"), 18.0);
+        assert_eq!(per_mtok("claude-opus-5.6"), 30.0);
+        assert_eq!(per_mtok("claude-haiku-5.6"), 6.0);
+
+        assert_eq!(get_k_ref("claude-opus-5.6"), 2.36);
+        assert_eq!(get_k_ref("claude-opus-6"), 2.36);
+        assert_eq!(get_k_ref("claude-sonnet-5.6"), 1.43);
+        assert_eq!(get_k_ref("claude-haiku-5.6"), 1.43);
+    }
+
+    #[test]
     fn test_pricing_haiku_5_5() {
         // 低档（≤100K）：1M output 单独不触发跳档（阈值只判 input）
         assert!((calculate_cost("claude-haiku-5.5", 0, 1_000_000) - 0.50).abs() < 1e-9);

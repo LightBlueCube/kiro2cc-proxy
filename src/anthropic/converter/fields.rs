@@ -3,31 +3,35 @@
 
 use crate::anthropic::types::MessagesRequest;
 
-use super::model::is_haiku_55;
+use crate::model::model_id::{ClaudeModel, FAMILY_HAIKU, FAMILY_OPUS, Generation};
+
 use super::thinking::{additional_fields_skipped, is_gpt_model};
 
-/// claude-opus-5 / claude-opus-4.7 / claude-opus-4.8 Max Output = 128K（1M 窗口代际）
+/// 1M 窗口代际（opus 4.7 起、haiku 5.5 起）Max Output = 128K
 const MAX_OUTPUT_TOKENS_LARGE_WINDOW: i32 = 128_000;
 /// 标准模型（sonnet 等）Max Output = 64K
 const MAX_OUTPUT_TOKENS_STANDARD: i32 = 64_000;
 /// Kiro 侧 schema 对 max_tokens 的强制最小值（对所有 Claude 代际生效）
 const KIRO_MIN_MAX_TOKENS: i32 = 1_024;
 
+/// opus 从该版本起是 1M 窗口代际
+const OPUS_LARGE_WINDOW_FROM: Generation = (4, 7);
+/// haiku 从该版本起是 1M 窗口代际
+const HAIKU_LARGE_WINDOW_FROM: Generation = (5, 5);
+
 /// 根据模型返回 Kiro 允许的 max_tokens 上限
-/// claude-opus-5 / claude-opus-4.7 / claude-opus-4.8 Max Output = 128K（1M 窗口代际）
-/// claude-sonnet-5 Max Output = 64K，与 sonnet-4.x 同档，走默认分支即可
+///
+/// 按家族和版本号判定，更新的版本沿用同家族最新一档；sonnet 各代际均为 64K。
 pub(super) fn model_max_output_tokens(model: &str) -> i32 {
-    let m = model.to_lowercase();
-    if m.contains("opus-4-7")
-        || m.contains("opus-4.7")
-        || m.contains("opus-4-8")
-        || m.contains("opus-4.8")
-        || m.contains("opus-5")
-        || m.contains("opus.5")
-        || m.contains("opus 5")
-        // haiku 5.5：与 5.5 代际同档 128K（1M 窗口代际）
-        || is_haiku_55(&m)
-    {
+    let has_large_window = ClaudeModel::parse(model).is_some_and(|claude| {
+        let since = match claude.family() {
+            FAMILY_OPUS => OPUS_LARGE_WINDOW_FROM,
+            FAMILY_HAIKU => HAIKU_LARGE_WINDOW_FROM,
+            _ => return false,
+        };
+        claude.is_at_least(since)
+    });
+    if has_large_window {
         MAX_OUTPUT_TOKENS_LARGE_WINDOW
     } else {
         MAX_OUTPUT_TOKENS_STANDARD

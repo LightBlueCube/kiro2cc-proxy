@@ -24,9 +24,13 @@ fn test_model_max_output_tokens_opus_5() {
     // 点号变体
     assert_eq!(model_max_output_tokens("claude-haiku.5.5"), 128000);
 
-    // 回归：非 5.5 的 haiku-5.x 走标准 64K 档
+    // 5.5 之前的 haiku 走标准 64K 档；5.5 之后的版本沿用 5.5 的档位
     assert_eq!(model_max_output_tokens("claude-haiku-5.0"), 64000);
-    assert_eq!(model_max_output_tokens("claude-haiku-5.6"), 64000);
+    assert_eq!(model_max_output_tokens("claude-haiku-5.6"), 128000);
+
+    // 新版本沿用同家族最新档位，不需要改代码
+    assert_eq!(model_max_output_tokens("claude-opus-5.6"), 128000);
+    assert_eq!(model_max_output_tokens("claude-sonnet-5.6"), 64000);
 
     // 回归：其他档位不变
     assert_eq!(model_max_output_tokens("claude-opus-4.6"), 64000);

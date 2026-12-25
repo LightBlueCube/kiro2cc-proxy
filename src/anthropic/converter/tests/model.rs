@@ -73,10 +73,33 @@ fn test_map_model_haiku_5_5_aliases() {
         "claude-haiku-4.5"
     );
 
-    // 回归：非 5.5 的 haiku-5.x 不被误命中（原谓词只判主版本前缀会命中）
-    assert_eq!(map_model("claude-haiku-5.0").unwrap(), "claude-haiku-4.5");
-    assert_eq!(map_model("claude-haiku-5.6").unwrap(), "claude-haiku-4.5");
-    assert_eq!(map_model("claude-haiku-50").unwrap(), "claude-haiku-4.5");
+    // 非 5.5 的 haiku-5.x 保持自己的版本，不被改写成别的型号（上游没有时由上游报错）
+    assert_eq!(map_model("claude-haiku-5.0").unwrap(), "claude-haiku-5");
+    assert_eq!(map_model("claude-haiku-5.6").unwrap(), "claude-haiku-5.6");
+    assert_eq!(map_model("claude-haiku-50").unwrap(), "claude-haiku-50");
+}
+
+#[test]
+fn test_map_model_new_generation_is_not_downgraded() {
+    // 回归：sonnet-5-6 曾因 `sonnet-5` 子串判定被降级成 claude-sonnet-5
+    assert_eq!(map_model("claude-sonnet-5-6").unwrap(), "claude-sonnet-5.6");
+    assert_eq!(map_model("claude-sonnet-5.6").unwrap(), "claude-sonnet-5.6");
+    assert_eq!(
+        map_model("claude-sonnet-5-6-thinking").unwrap(),
+        "claude-sonnet-5.6"
+    );
+    assert_eq!(map_model("claude-opus-5-6").unwrap(), "claude-opus-5.6");
+    assert_eq!(map_model("claude-opus-6").unwrap(), "claude-opus-6");
+    assert_eq!(map_model("claude-sonnet-5").unwrap(), "claude-sonnet-5");
+}
+
+#[test]
+fn test_map_model_accepts_claude_code_and_bedrock_spellings() {
+    assert_eq!(map_model("claude-opus-4-6[1m]").unwrap(), "claude-opus-4.6");
+    assert_eq!(
+        map_model("us.anthropic.claude-sonnet-4-5-20250929-v1:0").unwrap(),
+        "claude-sonnet-4.5"
+    );
 }
 
 #[test]
