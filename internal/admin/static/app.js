@@ -1046,6 +1046,8 @@ views.settings = (container, openTopic) => {
     const riskBanThreshold = h("input", { type: "number", min: 0, max: 1000, value: s.risk_ban_threshold });
     const riskBanDuration = h("input", { value: s.risk_ban_duration, pattern: "[0-9hms.]+", placeholder: t("settings.risk.ban_duration.placeholder") });
     const refuseHarness = h("input", { type: "checkbox", checked: s.refuse_harness_prompts });
+    const refuseLowToolCount = h("input", { type: "checkbox", checked: s.refuse_low_tool_count });
+    const minTools = h("input", { type: "number", min: 1, max: 64, value: s.min_tools });
     // The harness signatures are edited as JSON; ↺ puts back the built-in list.
     const signaturesJSON = list => JSON.stringify(list, null, 2);
     const signatures = h("textarea", { rows: 18, spellcheck: "false", style: "width:100%" });
@@ -1077,6 +1079,7 @@ views.settings = (container, openTopic) => {
           turns_per_account: Number(turns.value), max_workers: Number(maxWorkers.value), snapshot_ttl: ttl.value, session_idle_close: idleClose.value, park_ttl: parkTTL.value, log_level: level.value,
           retention_days: Number(retention.value), prices: prices.read(),
           refuse_harness_prompts: refuseHarness.checked, harness_signatures: readSignatures(),
+          refuse_low_tool_count: refuseLowToolCount.checked, min_tools: Number(minTools.value),
           fallback_proxy: fallback.value.trim(), allow_direct: direct.checked, egress_rules: ruleLines(egressRules.value),
           capture_upstream: capture.checked, capture_response_mib: Number(captureLimit.value),
           risk_control: riskControl.checked, flagged_prompt_retention_days: Number(flaggedRetention.value),
@@ -1142,7 +1145,12 @@ views.settings = (container, openTopic) => {
         h("h3", {}, t("settings.signatures")),
         h("p", { class: "muted" }, t("settings.signatures.note")),
         signatures,
-        h("div", { class: "row", style: "margin-top:8px" }, signaturesReset)),
+        h("div", { class: "row", style: "margin-top:8px" }, signaturesReset),
+        h("h3", {}, t("settings.min_tools")),
+        h("div", { class: "row" },
+          h("span", { class: "with-reset" }, h("label", { class: "check" }, refuseLowToolCount, t("settings.min_tools.enable")), resetButton(refuseLowToolCount, d.refuse_low_tool_count)),
+          h("label", {}, t("settings.min_tools.count"), withReset(minTools, d.min_tools))),
+        h("p", { class: "muted" }, t("settings.min_tools.note"))),
       h("details", { class: "card fold topic", open: openTopic === "flagged" },
         h("summary", {}, t("flagged.title")),
         h("div", { class: "row" },

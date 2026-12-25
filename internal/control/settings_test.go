@@ -97,6 +97,45 @@ func TestLoadSettingsHarnessSignatures(t *testing.T) {
 	}
 }
 
+func TestLoadSettingsMinTools(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "agyrelay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	s, err := LoadSettings(context.Background(), st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.RefuseLowToolCount || s.MinTools != 4 {
+		t.Fatalf("refuse %v with min_tools %d, want it on with 4", s.RefuseLowToolCount, s.MinTools)
+	}
+
+	if err := st.SetSetting(context.Background(), settingsKey, map[string]any{"refuse_low_tool_count": false, "min_tools": 8}); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = LoadSettings(context.Background(), st); err != nil || s.RefuseLowToolCount || s.MinTools != 8 {
+		t.Fatalf("stored refuse_low_tool_count = %v, min_tools = %d, %v, want off with 8", s.RefuseLowToolCount, s.MinTools, err)
+	}
+
+	for _, bad := range []int{-1, 65} {
+		bad := bad
+		s := DefaultSettings()
+		s.MinTools = bad
+		if err := s.validate(); err == nil {
+			t.Errorf("min_tools = %d passed validation", bad)
+		}
+	}
+	// 0 is a degenerate but valid value: every request offers at least 0
+	// tools, so it behaves like refuse_low_tool_count off without one.
+	zero := DefaultSettings()
+	zero.MinTools = 0
+	if err := zero.validate(); err != nil {
+		t.Errorf("min_tools = 0: %v", err)
+	}
+}
+
 func TestLoadSettingsInitializesMissingKeysInDB(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "agyrelay.db"))
 	if err != nil {
@@ -175,7 +214,7 @@ func TestLoadSettingsInitializesMissingKeysInDB(t *testing.T) {
 	if _, err := st.Setting(ctx, settingsKey, &stored); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"turns_per_account", "max_workers", "snapshot_ttl", "session_idle_close", "park_ttl", "log_level", "retention_days", "prices", "refuse_harness_prompts", "harness_signatures", "fallback_proxy", "allow_direct", "egress_rules", "risk_control", "flagged_prompt_retention_days", "risk_ban_threshold", "risk_ban_duration", "warmup_full_pools", "warmup_models", "reset_routing", "reset_routing_start_hours", "reset_routing_max_weight", "reset_routing_stop_percent"} {
+	for _, key := range []string{"turns_per_account", "max_workers", "snapshot_ttl", "session_idle_close", "park_ttl", "log_level", "retention_days", "prices", "refuse_harness_prompts", "harness_signatures", "refuse_low_tool_count", "min_tools", "fallback_proxy", "allow_direct", "egress_rules", "risk_control", "flagged_prompt_retention_days", "risk_ban_threshold", "risk_ban_duration", "warmup_full_pools", "warmup_models", "reset_routing", "reset_routing_start_hours", "reset_routing_max_weight", "reset_routing_stop_percent"} {
 		if _, ok := stored[key]; !ok {
 			t.Errorf("persisted settings still missing key %q: %+v", key, stored)
 		}

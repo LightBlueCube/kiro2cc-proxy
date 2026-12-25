@@ -16,6 +16,12 @@ var DefaultSignatures = []Signature{
 		"You are an AI agent running in OpenCode, a coding agent harness",
 		"You are an AI agent powered by OpenCode, a coding agent harness",
 		"users should report the issue at https://github.com/anomalyco/opencode",
+		// Its title (v1.18.8 and v2.0.1) and compaction (v1.18.8 only; v2.0.1+
+		// reuses the main prompt instead) agents swap in their own prompt with
+		// no "opencode" in it.
+		"You are a title generator. You output ONLY a thread title.",
+		"You are an anchored context summarization assistant for coding sessions.",
+		"Write like a pull request description",
 	}, Words: []string{
 		"OpenCode",
 		"OpenCodes",
@@ -119,6 +125,10 @@ var DefaultSignatures = []Signature{
 		"oh my pi",
 		"Oh My Pi coding harness",
 		"You are omp's trusted coding assistant",
+		// Its title and compaction agents swap in their own prompt with no
+		// "omp" in it.
+		"You are a title function for a coding agent.",
+		"coding-assistant conversations in the exact specified structured format",
 	}, Words: []string{
 		"omp",
 	}},
@@ -136,6 +146,9 @@ var DefaultSignatures = []Signature{
 		"deepseek",
 		"DeepSeek Harness",
 		"powered by DeepSeek Harness",
+		// Its title agent swaps in its own prompt with no "deepseek" in it;
+		// compaction reuses the main prompt instead.
+		"Create a concise title for an AI coding-assistant session from the supplied human messages.",
 	}},
 	{Name: "Agent Zero", Phrases: []string{
 		"Agent Zero",
@@ -194,5 +207,11 @@ var DefaultSignatures = []Signature{
 		"/help: Get help with using CodeBuddy Code",
 		"users should report the issue at https://cnb.cool/codebuddy/codebuddy-code",
 		"You are CodeBuddy, a highly skilled software engineer",
+		// Its terminal-title-generator and contextSummary agents (compaction's
+		// own "compact" agent keeps "You are CodeBuddy Code" instead) swap in
+		// their own prompt with no "CodeBuddy" in it. WorkBuddy bundles the
+		// same CLI and agents.
+		"Generate a concise, sentence-case title (3-7 words) that captures the main topic or goal of this coding session.",
+		"You are a helpful AI assistant tasked with summarizing conversations.",
 	}},
 }

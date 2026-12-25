@@ -72,6 +72,17 @@ type Settings struct {
 	// HarnessSignatures recognize it.
 	RefuseHarnessPrompts bool                  `json:"refuse_harness_prompts"`
 	HarnessSignatures    []sysprompt.Signature `json:"harness_signatures"`
+	// RefuseLowToolCount refuses a request offering fewer tools than
+	// MinTools: a harness's real agentic main loop always offers its full
+	// toolset, so a request offering fewer is either non-agentic traffic or
+	// exactly the kind of role (title generation, compaction, ...) a
+	// harness swaps in a bespoke, unlisted system prompt for. Independent
+	// of RefuseHarnessPrompts: a backstop for a role HarnessSignatures does
+	// not (yet) name.
+	RefuseLowToolCount bool `json:"refuse_low_tool_count"`
+	// MinTools is how many tools a request must offer while
+	// RefuseLowToolCount is on.
+	MinTools int `json:"min_tools"`
 	// FallbackProxy carries the traffic of accounts without their own
 	// proxy ("" = none).
 	FallbackProxy string `json:"fallback_proxy"`
@@ -128,7 +139,7 @@ type Settings struct {
 // DefaultSettings are the settings before the admin changes any.
 func DefaultSettings() Settings {
 	return Settings{TurnsPerAccount: 8, SnapshotTTL: "24h", SessionIdleClose: "5m", ParkTTL: "5m", LogLevel: "info", RetentionDays: 90, CaptureResponseMiB: 4,
-		RefuseHarnessPrompts: true, RiskControl: true, FlaggedPromptRetentionDays: 30,
+		RefuseHarnessPrompts: true, RefuseLowToolCount: true, MinTools: 4, RiskControl: true, FlaggedPromptRetentionDays: 30,
 		RiskBanThreshold: 2, RiskBanDuration: "24h",
 		EgressRules:             slices.Clone(egress.DefaultRules),
 		Prices:                  slices.Clone(usage.DefaultPrices),
@@ -143,6 +154,7 @@ var logLevels = map[string]slog.Level{"debug": slog.LevelDebug, "info": slog.Lev
 
 const (
 	maxParkTTL                 = 24 * time.Hour
+	maxMinTools                = 64
 	minResetRoutingStartHours  = 1
 	maxResetRoutingStartHours  = 7 * 24
 	minResetRoutingMaxWeight   = 2
@@ -198,6 +210,9 @@ func (s Settings) validate() error {
 	}
 	if err := sysprompt.ValidateSignatures(s.HarnessSignatures); err != nil {
 		return err
+	}
+	if s.MinTools < 0 || s.MinTools > maxMinTools {
+		return fmt.Errorf("min_tools must be between 0 and %d", maxMinTools)
 	}
 	if err := validateWarmupModels(s.WarmupModels); err != nil {
 		return err
@@ -511,6 +526,7 @@ func (c *Control) UpdateSettings(ctx context.Context, s Settings) error {
 	c.cfg.Gateway.SetIdleClose(s.SessionIdleCloseDuration())
 	c.cfg.Gateway.SetParkTTL(s.ParkTTLDuration())
 	c.cfg.Gateway.SetHarnessPrompts(s.HarnessSignatures, s.RefuseHarnessPrompts)
+	c.cfg.Gateway.SetMinTools(s.MinTools, s.RefuseLowToolCount)
 	c.cfg.Flags.SetEnabled(s.RiskControl)
 	c.cfg.Level.Set(s.Level())
 	c.cfg.Recorder.SetPrices(s.Prices)

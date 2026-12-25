@@ -174,6 +174,8 @@ func runServe(args []string) error {
 		KeepForQuota:         monitor.KeepForQuota,
 		RefuseHarnessPrompts: settings.RefuseHarnessPrompts,
 		HarnessSignatures:    settings.HarnessSignatures,
+		RefuseLowToolCount:   settings.RefuseLowToolCount,
+		MinTools:             settings.MinTools,
 		Log:                  log.With("component", "gateway"),
 	})
 	if err != nil {

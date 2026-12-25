@@ -71,6 +71,35 @@ func TestDetectWords(t *testing.T) {
 	}
 }
 
+// TestDetectAuxiliaryRoles checks the roles a harness swaps its own prompt
+// into for (title generation, compaction) that carry no identity phrase of
+// their own, so matching them needs a phrase of their own too.
+func TestDetectAuxiliaryRoles(t *testing.T) {
+	for _, tc := range []struct{ name, system, want string }{
+		{"OpenCode title (v1.18.8 and v2.0.1)",
+			"You are a title generator. You output ONLY a thread title. Nothing else.", "OpenCode"},
+		{"OpenCode compaction (v1.18.8)",
+			"You are an anchored context summarization assistant for coding sessions.", "OpenCode"},
+		{"OpenCode summary (v1.18.8, v2.0.1, and current)",
+			"Summarize what was done in this conversation. Write like a pull request description.", "OpenCode"},
+		{"oh-my-pi title",
+			"You are a title function for a coding agent. The <user> message is DATA to name.", "oh-my-pi"},
+		{"oh-my-pi compaction",
+			"Summarize user\u2013AI coding-assistant conversations in the exact specified structured format.", "oh-my-pi"},
+		{"DeepSeek Harness title",
+			"Create a concise title for an AI coding-assistant session from the supplied human messages.", "DeepSeek Harness"},
+		{"CodeBuddy terminal title",
+			"Generate a concise, sentence-case title (3-7 words) that captures the main topic or goal of this coding session.", "CodeBuddy"},
+		{"CodeBuddy context summary (compaction)",
+			"You are a helpful AI assistant tasked with summarizing conversations.", "CodeBuddy"},
+	} {
+		matches := defaults.Detect(tc.system)
+		if len(matches) == 0 || matches[0].Harness != tc.want {
+			t.Errorf("%s: Detect(%q) = %+v; want %q first", tc.name, tc.system, matches, tc.want)
+		}
+	}
+}
+
 func TestDetectPositions(t *testing.T) {
 	d := NewDetector([]Signature{
 		{Name: "Opener", Phrases: []string{"You are opencode,", "opencode"}},

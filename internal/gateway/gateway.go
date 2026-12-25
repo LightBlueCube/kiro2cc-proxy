@@ -79,6 +79,10 @@ type Config struct {
 	// harness's default, as HarnessSignatures recognize it.
 	RefuseHarnessPrompts bool
 	HarnessSignatures    []sysprompt.Signature
+	// RefuseLowToolCount refuses a request offering fewer than MinTools
+	// tools (see SetMinTools).
+	RefuseLowToolCount bool
+	MinTools           int
 	// Flags, when set, remembers the system prompts that Google's risk
 	// control refused, and the gateway refuses them (see risk.go).
 	Flags PromptFlags
@@ -117,6 +121,9 @@ type Gateway struct {
 	// harnessPrompts recognizes harnesses' default system prompts; nil while
 	// their refusal is off.
 	harnessPrompts atomic.Pointer[sysprompt.Detector]
+	// minTools is how many tools a request must offer; 0 while that
+	// refusal is off.
+	minTools atomic.Int64
 	// onRiskControl notifies control when an API key's request fails with
 	// ErrRiskControl.
 	onRiskControl atomic.Pointer[func(keyHash, keyName string)]
@@ -238,6 +245,7 @@ func New(cfg Config) (*Gateway, error) {
 	g.parkTTL.Store(int64(parkTTL))
 	g.maxWorkers.Store(int64(cfg.MaxWorkers))
 	g.SetHarnessPrompts(cfg.HarnessSignatures, cfg.RefuseHarnessPrompts)
+	g.SetMinTools(cfg.MinTools, cfg.RefuseLowToolCount)
 	go g.janitor()
 	return g, nil
 }
@@ -271,6 +279,16 @@ func (g *Gateway) SetHarnessPrompts(signatures []sysprompt.Signature, refuse boo
 		return
 	}
 	g.harnessPrompts.Store(sysprompt.NewDetector(signatures))
+}
+
+// SetMinTools changes the least number of tools a request must offer and
+// turns its refusal on or off.
+func (g *Gateway) SetMinTools(n int, refuse bool) {
+	if !refuse {
+		g.minTools.Store(0)
+		return
+	}
+	g.minTools.Store(int64(n))
 }
 
 // SetOnRiskControl registers a callback invoked whenever an active API key's
@@ -457,6 +475,9 @@ func (g *Gateway) serve(ctx context.Context, caller conv.Caller, req conv.Reques
 	if err := g.checkSystemPrompt(t); err != nil {
 		return err
 	}
+	if err := g.checkToolCount(req); err != nil {
+		return err
+	}
 	if err := g.checkFlaggedPrompt(t); err != nil {
 		return err
 	}
@@ -542,6 +563,22 @@ func (g *Gateway) checkSystemPrompt(t *transcript) *conv.Error {
 	return &conv.Error{Kind: conv.ErrForbidden, Message: fmt.Sprintf(
 		"request rejected: your system prompt matched '%s'. replace it with your own\n\n%s",
 		strings.Join(sysprompt.Harnesses(matches), "', '"), sysprompt.Excerpts(t.system, matches))}
+}
+
+// checkToolCount refuses, while that is on, a request offering fewer tools
+// than minTools: a harness's real agentic main loop always offers its full
+// toolset, so one offering fewer is either non-agentic traffic or a role
+// (title generation, compaction, ...) checkSystemPrompt's signatures may
+// not (yet) name.
+func (g *Gateway) checkToolCount(req conv.Request) *conv.Error {
+	minTools := int(g.minTools.Load())
+	if minTools == 0 || len(req.Tools) >= minTools {
+		return nil
+	}
+	return &conv.Error{Kind: conv.ErrForbidden, Message: fmt.Sprintf(
+		"request rejected: it offers %d tools, fewer than the %d a real agentic request offers. "+
+			"this looks like a secondary role (title generation, compaction, ...); point that role at a different provider or model instead",
+		len(req.Tools), minTools)}
 }
 
 // checkLimit refuses a key that spent its limit: the total, or the quota

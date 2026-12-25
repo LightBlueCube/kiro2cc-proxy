@@ -163,6 +163,10 @@
   "settings.signatures": "Harness signatures",
   "settings.signatures.note": "JSON array of {\"name\", \"phrases\", \"words\"}. \"phrases\" match as substrings; \"words\" match whole words only (so \"pi\" won't match \"api\"). Matching ignores case and formatting.",
   "settings.signatures.invalid": "Harness signatures are not valid JSON: {error}",
+  "settings.min_tools": "Minimum tools",
+  "settings.min_tools.enable": "Reject requests offering too few tools",
+  "settings.min_tools.count": "Required tool count",
+  "settings.min_tools.note": "A real agentic request offers its full toolset; one offering fewer is likely a role (title generation, compaction, ...) a harness swaps an unlisted system prompt in for, or isn't agentic traffic. Independent of harness signatures: a backstop for a role they don't name.",
 
   "flagged.title": "System prompts risk control",
   "flagged.note": "When Google's risk system treats a request as risky (usually because of the system prompt), it returns a 429 without a Retry-After. agyrelay flags those prompts for 24 hours and blocks matching requests before they reach any account.",

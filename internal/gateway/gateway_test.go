@@ -1002,6 +1002,44 @@ func TestRefuseHarnessPrompt(t *testing.T) {
 	}
 }
 
+// manyTools returns n distinct tool specs, for requests whose tool count
+// matters.
+func manyTools(n int) []conv.ToolSpec {
+	tools := make([]conv.ToolSpec, n)
+	for i := range tools {
+		tools[i] = conv.ToolSpec{Name: fmt.Sprintf("tool%d", i), Description: "d", Parameters: json.RawMessage(`{"type":"object"}`)}
+	}
+	return tools
+}
+
+func TestRefuseLowToolCount(t *testing.T) {
+	h := newHarness(t, 1, nil)
+	ctx := context.Background()
+	messages := []conv.Message{user("hello")}
+
+	if res := h.complete(ctx, "alice", conv.Request{Model: "gemini-3.8-flash", Messages: messages, Tools: []conv.ToolSpec{readTool}}); res.err != nil {
+		t.Fatalf("refusal off: %v", res.err)
+	}
+
+	h.gw.SetMinTools(4, true)
+	refused := h.complete(ctx, "alice", conv.Request{Model: "gemini-3.8-flash", Messages: messages, Tools: []conv.ToolSpec{readTool}})
+	if refused.err == nil || refused.err.Kind != conv.ErrForbidden || !strings.Contains(refused.err.Message, "offers 1 tools, fewer than the 4") ||
+		!strings.Contains(refused.err.Message, "different provider or model") {
+		t.Fatalf("err = %+v, want a refusal naming the tool counts and recommending another provider", refused.err)
+	}
+	if res := h.complete(ctx, "alice", conv.Request{Model: "gemini-3.8-flash", Messages: messages, Tools: manyTools(4)}); res.err != nil {
+		t.Fatalf("enough tools: %v", res.err)
+	}
+	if n := len(h.requests("session/prompt")); n != 2 {
+		t.Fatalf("session/prompt count = %d, want 2 (the refused request reaches no agy)", n)
+	}
+
+	h.gw.SetMinTools(4, false)
+	if res := h.complete(ctx, "alice", conv.Request{Model: "gemini-3.8-flash", Messages: messages, Tools: []conv.ToolSpec{readTool}}); res.err != nil {
+		t.Fatalf("refusal turned off again: %v", res.err)
+	}
+}
+
 func TestSystemMessagePlacement(t *testing.T) {
 	h := newHarness(t, 1, nil)
 	ctx := context.Background()

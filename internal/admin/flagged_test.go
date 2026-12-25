@@ -2,6 +2,8 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -188,6 +190,12 @@ func TestKeyRiskControlAutoBanAndEnable(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The default minimum tool count must not trip while a request's risk
+	// control, not its tool count, is what this test exercises.
+	var tools []conv.ToolSpec
+	for i := range 4 {
+		tools = append(tools, conv.ToolSpec{Name: fmt.Sprintf("tool%d", i), Description: "d", Parameters: json.RawMessage(`{"type":"object"}`)})
+	}
 	runReq := func(sys string) *conv.Error {
 		caller, ok := e.ctl.Lookup(token)
 		if !ok {
@@ -200,6 +208,7 @@ func TestKeyRiskControlAutoBanAndEnable(t *testing.T) {
 				{Role: conv.RoleSystem, Text: sys},
 				{Role: conv.RoleUser, Text: "hi"},
 			},
+			Tools: tools,
 		}) {
 			if ev.Err != nil {
 				gotErr = ev.Err
